@@ -1276,7 +1276,10 @@ class Panel(QMainWindow):
             # Persistent lane: one process translates several books in order (models load once).
             group = [job]
             if lane_books:
-                group += [j for j in self.jobs if j is not job and j['status'] == '待處理'][:lane_books - 1]
+                pending = [j for j in self.jobs if j['status'] == '待處理']
+                slots = self.concurrent.value() - active
+                group_size = min(lane_books, (len(pending) + slots - 1) // slots)
+                group += [j for j in pending if j is not job][:group_size - 1]
             logs = batch.PROJECT_ROOT / 'result' / 'batch_logs'
             logs.mkdir(parents=True, exist_ok=True)
             path = batch.make_log_path(logs, self.jobs.index(job) + 1, job['book'].name)

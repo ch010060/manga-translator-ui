@@ -128,6 +128,21 @@ class Cases(LaneTests):
         self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys('abcd', '已完成'))
         self.assertEqual(sorted(l['books'] for l in self.launches()), [['a', 'b'], ['c', 'd']])
 
+    def test_lane_groups_fill_available_parallel_slots(self):
+        for count, expected in ((2, [1, 1]), (3, [1, 1, 1]),
+                                (5, [2, 2, 1]), (12, [4, 4, 4]),
+                                (15, [4, 4, 4])):
+            with self.subTest(books=count):
+                books = [f'book_{count}_{i}' for i in range(count)]
+                jobs = self.start(books, lane_books=4, concurrency=3)
+                leaders = [j for j in jobs.values()
+                           if j['process'] is not None and j['lane'][0] is j]
+                self.assertEqual([len(j['lane']) for j in leaders], expected)
+                self.assertEqual(sum(j['status'] == '待處理' for j in jobs.values()),
+                                 count - sum(expected))
+                self.settled()
+                self.assertTrue(all(jobs[name]['status'] == '已完成' for name in books))
+
     def test_crash_requeues_unreached_books_once(self):
         jobs = self.start(['a', 'b', 'c'], lane_books=3, mode='crash_second_once')
         self.settled()
@@ -218,7 +233,7 @@ class Cases(LaneTests):
         self.settled()
         jobs = {j['book'].name: j for j in self.window.jobs}
         self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys('abcde', '已完成'))
-        self.assertEqual(sorted(l['books'] for l in self.launches()), [['a', 'b', 'c', 'd'], ['e']])
+        self.assertEqual(sorted(l['books'] for l in self.launches()), [['a', 'b'], ['c', 'd'], ['e']])
         self.assertTrue(all(l['lane'] and not l['subprocess'] for l in self.launches()))
 
     def test_lane_off_keeps_one_process_per_book(self):
