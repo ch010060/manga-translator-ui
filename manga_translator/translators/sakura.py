@@ -209,12 +209,10 @@ class SakuraTranslator(CommonTranslator):
 
     def __init__(self):
         super().__init__()
-        self.client = openai.AsyncOpenAI(api_key = openai.api_key or 'empty')
         if "/v1" not in SAKURA_API_BASE:
-            self.client.base_url = SAKURA_API_BASE + "/v1"
+            self.api_base = SAKURA_API_BASE + "/v1"
         else:
-            self.client.base_url = SAKURA_API_BASE
-        self.client.api_key = "sk-114514"
+            self.api_base = SAKURA_API_BASE
         self.temperature = 0.3
         self.top_p = 0.3
         self.frequency_penalty = 0.1
@@ -542,16 +540,18 @@ class SakuraTranslator(CommonTranslator):
                 "content": user_prompt
             }
         ]
-        response = await self.client.chat.completions.create(
-            model="sukinishiro",
-            messages=messages,
-            temperature=self.temperature,
-            top_p=self.top_p,
-            max_tokens=max_token_num,
-            frequency_penalty=self.frequency_penalty,
-            seed=-1,
-            extra_query=extra_query,
-        )
+        # The cached translator can outlive the pipeline worker's event loop.
+        async with openai.AsyncOpenAI(base_url=self.api_base, api_key="sk-114514") as client:
+            response = await client.chat.completions.create(
+                model="sukinishiro",
+                messages=messages,
+                temperature=self.temperature,
+                top_p=self.top_p,
+                max_tokens=max_token_num,
+                frequency_penalty=self.frequency_penalty,
+                seed=-1,
+                extra_query=extra_query,
+            )
         
         # 验证响应对象是否有效
         validate_openai_response(response, self.logger)
