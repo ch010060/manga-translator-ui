@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 from functools import lru_cache
 from pathlib import Path
@@ -1297,7 +1297,11 @@ class Panel(QMainWindow):
             env.insert('PYTHONUNBUFFERED', '1')
             env.insert('PYTHONIOENCODING', 'utf-8')
             process.setProcessEnvironment(env)
-            command = batch.build_local_command(Path(sys.executable), job['book'], self.options)
+            pending_count = sum(j['status'] == '待處理' for j in self.jobs)
+            options = self.options
+            if active + pending_count < self.concurrent.value():
+                options = replace(options, intra_book_concurrent=True)
+            command = batch.build_local_command(Path(sys.executable), job['book'], options)
             if lane_books:
                 at = command.index('-i')
                 command[at + 1:at + 2] = [str(j['book']) for j in group]

@@ -930,6 +930,10 @@ class ConcurrentPipeline:
         Returns:
             处理完成的Context列表
         """
+        # Qt's native Windows application must be created before entering worker threads.
+        from ..rendering.text_render import _ensure_qt_runtime
+        _ensure_qt_runtime()
+
         self.total_images = len(file_paths)
         self.start_time = datetime.now(timezone.utc)
         

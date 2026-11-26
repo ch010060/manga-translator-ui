@@ -143,6 +143,28 @@ class Cases(LaneTests):
                 self.settled()
                 self.assertTrue(all(jobs[name]['status'] == '已完成' for name in books))
 
+    def test_underfilled_batch_automatically_enables_book_pipeline(self):
+        for count in (1, 2, 3, 5):
+            with self.subTest(books=count):
+                books = [f'auto_{count}_{i}' for i in range(count)]
+                with patch.object(panel.batch, 'build_local_command',
+                                  wraps=panel.batch.build_local_command) as build:
+                    self.start(books, lane_books=4, concurrency=3)
+                    self.assertEqual(
+                        [call.args[2].intra_book_concurrent for call in build.call_args_list],
+                        [count < 3] * min(count, 3))
+                    self.assertFalse(self.window.options.intra_book_concurrent)
+                    self.settled()
+
+    def test_manual_book_pipeline_is_preserved_at_full_capacity(self):
+        self.window.advanced['intra_book_concurrent'] = True
+        with patch.object(panel.batch, 'build_local_command',
+                          wraps=panel.batch.build_local_command) as build:
+            self.start(['a', 'b', 'c'], lane_books=4, concurrency=3)
+            self.assertTrue(all(call.args[2].intra_book_concurrent
+                                for call in build.call_args_list))
+            self.settled()
+
     def test_crash_requeues_unreached_books_once(self):
         jobs = self.start(['a', 'b', 'c'], lane_books=3, mode='crash_second_once')
         self.settled()
