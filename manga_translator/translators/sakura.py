@@ -232,6 +232,8 @@ class SakuraTranslator(CommonTranslator):
         返回值: (是否重复, 去除重复后的文本, 重复次数, 重复模式)
         """
         repeated = False
+        count = 0
+        pattern = ""
         counts = []
         for pattern_length in range(1, len(s) // 2 + 1):
             i = 0
