@@ -24,10 +24,10 @@ for a in args[args.index('-i') + 1:]:
     if a.startswith('--'): break
     books.append(Path(os.path.abspath(a)))
 root = books[0].parent
-with open(root / 'launches.jsonl', 'a') as f:
+with open(root / f'launch-{time.time_ns()}-{os.getpid()}.json', 'x') as f:
     f.write(json.dumps({'books': [b.name for b in books], 'lane': '--book-lane' in args,
                         'subprocess': '--subprocess' in args}) + '\n')
-run = len((root / 'launches.jsonl').read_text().splitlines())  # 1-based launch number, encoded in pixels
+run = len(list(root.glob('launch-*.json')))  # 1-based launch number, encoded in pixels
 def save(path):
     Image.new('RGB', (8, 8), (run, 2, 3)).save(path)
 def counter(name):
@@ -65,10 +65,10 @@ for n, book in enumerate(books):
         sys.exit(3)
     if mode == 'crash_second_once' and n == 1 and not (root / 'crashed').exists():
         (root / 'crashed').write_text('1'); sys.exit(3)
-    if mode == 'stop_second' and n == 1:
+    if mode in ('stop_second', 'invalid_first') and n == 1:
         print('ready', flush=True); time.sleep(60)
     result = book / 'result'; result.mkdir(exist_ok=True)
-    if not (mode == 'lie' and n == 1):
+    if not ((mode == 'lie' and n == 1) or (mode == 'invalid_first' and n == 0)):
         for s in sorted(book.glob('*.png')):
             if force or not (result / s.name).exists():
                 save(result / s.name)
@@ -100,8 +100,7 @@ LaneTests.setUp = _setUp
 
 
 def launches(self):
-    path = self.root / 'launches.jsonl'
-    return [json.loads(l) for l in path.read_text().splitlines()] if path.exists() else []
+    return [json.loads(path.read_text()) for path in sorted(self.root.glob('launch-*.json'))]
 
 
 LaneTests.launches = launches
@@ -183,10 +182,39 @@ class Cases(LaneTests):
         self.pump(lambda: jobs['a']['lane_event'] is not None and 'ready' in jobs['a']['tail'])
         self.assertFalse(jobs['b']['lane_waiting'])  # b became the current book
         self.assertTrue(jobs['c']['lane_waiting'])
+        self.assertEqual(jobs['a']['status'], '已完成')
+        self.assertEqual(jobs['a']['done'], jobs['a']['total'])
+        self.assertIsNotNone(jobs['a']['process'])
+        finished_at = jobs['a']['end']
+        metrics = self.window.batch_metrics()
+        self.assertEqual((metrics['completed'], metrics['running']), (1, 1))
         self.window.stop()
         self.settled()
         self.assertEqual((jobs['a']['status'], jobs['b']['status'], jobs['c']['status']),
                          ('已完成', '已停止', '已停止'))
+        self.assertEqual(jobs['a']['end'], finished_at)
+
+    def check_invalid_early_outputs(self, force):
+        books = [self.book(name) for name in ('a', 'b')]
+        if force:
+            for book in books:
+                (book / 'result').mkdir()
+                for page in book.glob('*.png'):
+                    (book / 'result' / page.name).write_bytes(page.read_bytes())
+        self.window.advanced['lane_books'] = 2
+        self.window.concurrent.setValue(1)
+        self.launch('invalid_first', force)
+        first = self.window.jobs[0]
+        self.pump(lambda: first['lane_event'] is not None and 'ready' in first['tail'])
+        self.assertNotEqual(first['status'], '已完成')
+        self.window.stop()
+        self.settled()
+
+    def test_early_book_done_requires_valid_outputs(self):
+        self.check_invalid_early_outputs(False)
+
+    def test_early_book_done_rejects_unchanged_outputs_in_force_mode(self):
+        self.check_invalid_early_outputs(True)
 
     def test_waiting_books_do_not_stall(self):
         jobs = self.start(['a', 'b', 'c'], lane_books=3, mode='stop_second')

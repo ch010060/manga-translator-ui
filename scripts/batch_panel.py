@@ -1367,7 +1367,7 @@ class Panel(QMainWindow):
         return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
 
     def lane_events(self, leader, text):
-        """Record per-book `[LANE_EVENT]` notifications; outputs are still validated at finalize."""
+        """Validate completed books immediately while retaining the shared lane process."""
         lane = leader['lane']
         buf = leader['event_buf'] + text
         *lines, leader['event_buf'] = buf.split('\n')
@@ -1382,10 +1382,18 @@ class Panel(QMainWindow):
             if event.get('event') == 'lane_exit':
                 leader['lane_exit'] = event
                 continue
+            if event.get('event') != 'book_done':
+                continue
             for member in lane:
                 if member['lane_event'] is None and self.same_path(member['book'], event.get('book', '')):
                     member['lane_event'] = event
                     member['lane_waiting'] = False
+                    if not event.get('error') and not event.get('failed') and not event.get('interrupted'):
+                        done, errors = validate_outputs(
+                            member['outputs'], member.get('baseline') if self.options.force else None)
+                        if not errors:
+                            member.update(status='已完成', done=done, available=done,
+                                          end=time.monotonic(), error=None)
                     break
             nxt = next((m for m in lane if m['lane_event'] is None), None)
             if nxt is not None and nxt['lane_waiting']:
@@ -1504,7 +1512,7 @@ class Panel(QMainWindow):
             self.job_message(job, f"Result={'requeued (' + requeue + ')' if requeue else job['status']}; "
                              f"exit={job.get('exit_code')}; validated={job['done']}/{job['total']}; "
                              f"{job['error'] or ''}")
-            job['end'] = time.monotonic()
+            job['end'] = job.get('end') or time.monotonic()
             job['requeue'] = requeue
         if leader['file']:
             leader['file'].close()
@@ -1552,7 +1560,8 @@ class Panel(QMainWindow):
         if process is None or job.get('cleanup') is not None:
             return
         job['stop_reason'] = status
-        job['status'] = '清理中'
+        if job['status'] != '已完成':
+            job['status'] = '清理中'
         self.job_message(job, f'{status} requested. {detail}')
         cleaner = ProcessCleanup(process, job.get('guard'), self)
         job['cleanup'] = cleaner
@@ -1626,7 +1635,8 @@ class Panel(QMainWindow):
         return {
             'books': len(jobs), 'completed': sum(j['status'] == '已完成' for j in jobs),
             'failed': sum(j['status'] in failed for j in jobs),
-            'running': sum(j['process'] is not None and not j.get('lane_waiting') for j in jobs),
+            'running': sum(j['process'] is not None and not j.get('lane_waiting')
+                           and not j.get('lane_event') for j in jobs),
             'stopped': sum(j['status'] == '已停止' for j in jobs),
             'pages_total': sum(j['total'] for j in jobs), 'pages_done': progress,
             'pages_before': before, 'pages_available': sum(j['available'] for j in jobs),
