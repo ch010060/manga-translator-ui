@@ -143,7 +143,7 @@ def worker_translate_batch(
             try:
                 with profile.span('read_image'):
                     with open(file_path, 'rb') as f:
-                        image = open_pil_image(f, eager=True)
+                        image = open_pil_image(f, eager=True, max_height=cli_config.get('max_image_height', 0))
                 image.name = file_path
                 
                 contexts = await translator.translate_batch(

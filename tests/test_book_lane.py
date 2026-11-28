@@ -2,6 +2,7 @@
 import asyncio
 import os
 import json
+import io
 import types
 import unittest
 from unittest import mock
@@ -10,6 +11,23 @@ from manga_translator.mode import local
 
 
 class BookLaneTests(unittest.TestCase):
+    def test_lane_accepts_next_book_from_stdin_and_reuses_translator(self):
+        translator = mock.Mock()
+        seen = []
+
+        async def translate(paths, *args, **kwargs):
+            seen.append((paths, kwargs['translator']))
+            return dict(translator=translator, success=1, failed=0, skipped=0, total=1)
+
+        args = types.SimpleNamespace(input=['A'], book_lane_stdin=True)
+        with mock.patch.object(local, 'translate_files', translate), \
+             mock.patch('sys.stdin', io.StringIO(json.dumps('書本 B') + '\n')), \
+             mock.patch('builtins.print'):
+            result = asyncio.run(local.run_book_lane(args, None))
+        self.assertEqual(result, 0)
+        self.assertEqual(seen, [(['A'], None), (['書本 B'], translator)])
+        self.assertEqual(translator.end_book.call_count, 2)
+
     def test_lane_reuses_translator_and_isolates_books(self):
         created, seen = [], []
 

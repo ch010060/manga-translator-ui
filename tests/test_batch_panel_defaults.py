@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import batch_panel as panel
 
-APPROVED = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4, 'intra_book_concurrent': True}
+APPROVED = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4, 'intra_book_concurrent': True,
+            'max_image_height': 3000}
 UNCHANGED = {'memory_percent': 95, 'memory_limit': 0, 'batch_per_restart': 0,
              'force': False, 'stall_timeout': 600}
 
@@ -59,6 +60,17 @@ class GuiDefaultTests(unittest.TestCase):
         self.assertEqual({k: snapshot[k] for k in UNCHANGED}, UNCHANGED)
         self.assertEqual((self.window.concurrent.value(), self.window.batch_size.value()), (3, 1))
         self.assertTrue(self.window.advanced['use_subprocess'])  # legacy flag kept; lanes drop it per launch
+
+    def test_height_field_reaches_worker_command_and_can_be_disabled(self):
+        for height in (2400, 0):
+            self.in_dialog(lambda d: d.findChild(QSpinBox, 'max_image_height').setValue(height))
+            self.assertEqual(self.window.advanced['max_image_height'], height)
+            options = panel.batch.BatchOptions(max_image_height=height)
+            command = panel.batch.build_local_command(Path(sys.executable), Path('book'), options)
+            if height:
+                self.assertEqual(command[command.index('--max-image-height') + 1], str(height))
+            else:
+                self.assertNotIn('--max-image-height', command)
 
     def test_dialog_shows_and_reset_restores_approved_defaults(self):
         self.in_dialog(lambda d: self.assertEqual(d.findChild(QSpinBox, 'lane_books').value(), 4))

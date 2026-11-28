@@ -131,7 +131,7 @@ def _should_skip_existing_cli_file(file_path, cli_config, translator=None, save_
 def apply_cli_overrides(config_dict, args):
     """Use the same explicit CLI overrides in normal and subprocess local modes."""
     cli = config_dict.setdefault('cli', {})
-    for key in ('use_gpu', 'disable_onnx_gpu', 'format', 'batch_size', 'attempts'):
+    for key in ('use_gpu', 'disable_onnx_gpu', 'format', 'batch_size', 'attempts', 'max_image_height'):
         value = getattr(args, key, None)
         if value is not None:
             cli[key] = value
@@ -661,7 +661,17 @@ async def run_book_lane(args, config_service, verbose=False, overwrite=False):
 
     translator = None
     failed_books = 0
-    for index, book in enumerate(args.input):
+    def books():
+        yield from args.input
+        if getattr(args, 'book_lane_stdin', False):
+            import sys
+            for line in sys.stdin:
+                path = json.loads(line)
+                if not isinstance(path, str) or not path:
+                    raise ValueError('Lane book path must be a nonempty JSON string')
+                yield path
+
+    for index, book in enumerate(books()):
         if index and over_memory():  # between books: do not take the next one
             tripped['reason'] = over_memory()
             emit({'event': 'lane_exit', 'reason': 'memory', 'detail': tripped['reason'],

@@ -35,7 +35,8 @@ class ConcurrentPipeline:
     4. 渲染线程 → 翻译+修复完成后渲染出图
     
     batch_size 控制翻译批量大小（一次翻译多少张图片），
-    同时也限制等待翻译的队列长度，避免 API 太慢时检测/OCR 无限堆积。
+    同时限制等待翻译的队列长度；在途图片总数限制为 max(4, 2 * batch_size)，
+    避免翻译、修复或渲染较慢时检测/OCR 无限堆积。
     
     使用 queue.Queue 和 threading.Lock 进行线程间通信和同步。
     """
@@ -172,6 +173,17 @@ class ConcurrentPipeline:
 
         raise RuntimeError("并发流水线已停止，无法继续提交翻译任务")
 
+    async def _wait_for_pipeline_capacity(self):
+        # Bound loaded pages across every stage, including slow inpainting/rendering.
+        limit = max(4, 2 * self.batch_size)
+        while not self.stop_workers:
+            self._check_cancelled_or_raise("检测+OCR", "等待流水线释放图片内存")
+            with self._lock:
+                if len(self.base_contexts) < limit:
+                    return
+            await asyncio.sleep(0.05)
+        raise PipelineAbortError("并发流水线已停止")
+
     def _check_cancelled_or_raise(self, stage: str, detail: str = ""):
         """统一取消检查：区分用户取消与内部停机。"""
         if self.has_critical_error:
@@ -260,11 +272,13 @@ class ConcurrentPipeline:
                 ctx = None
                 current_stage = 'preprocessing'
                 try:
+                    await self._wait_for_pipeline_capacity()
                     # 分批加载：只在需要时加载图片
                     current_stage = 'preprocessing'
                     logger.debug(f"[检测+OCR] 加载图片: {file_path}")
                     with open(file_path, 'rb') as f:
-                        image = open_pil_image(f, eager=True)
+                        image = open_pil_image(f, eager=True,
+                                               max_height=getattr(self.translator, 'max_image_height', 0))
                     image.name = file_path
                     
                     # 创建上下文

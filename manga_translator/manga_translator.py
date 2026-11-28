@@ -367,6 +367,7 @@ class MangaTranslator:
         self._batch_configs = []   # 存储批量处理的配置
         # batch_concurrent 四并发模式（默认关闭，可通过配置开启）
         self.batch_concurrent = params.get('batch_concurrent', False)
+        self.max_image_height = max(0, int(params.get('max_image_height', 0)))
         
         # 添加模型加载状态标志
         self._models_loaded = False
@@ -2265,7 +2266,7 @@ class MangaTranslator:
                 image_path = image_or_path
                 try:
                     with open(image_path, 'rb') as f:
-                        image = open_pil_image(f, eager=True)
+                        image = open_pil_image(f, eager=True, max_height=getattr(self, 'max_image_height', 0))
                     image.name = image_path
                     loaded_items.append((image, config))
                 except Exception as exc:

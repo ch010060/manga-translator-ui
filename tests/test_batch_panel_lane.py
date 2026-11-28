@@ -24,7 +24,8 @@ for a in args[args.index('-i') + 1:]:
     if a.startswith('--'): break
     books.append(Path(os.path.abspath(a)))
 root = books[0].parent
-with open(root / f'launch-{time.time_ns()}-{os.getpid()}.json', 'x') as f:
+launch_path = root / f'launch-{time.time_ns()}-{os.getpid()}.json'
+with open(launch_path, 'x') as f:
     f.write(json.dumps({'books': [b.name for b in books], 'lane': '--book-lane' in args,
                         'subprocess': '--subprocess' in args}) + '\n')
 run = len(list(root.glob('launch-*.json')))  # 1-based launch number, encoded in pixels
@@ -42,7 +43,18 @@ def lane_exit(remaining):
     print('[LANE_EVENT] ' + json.dumps({'event': 'lane_exit', 'reason': 'memory', 'remaining': remaining}),
           flush=True)
     sys.exit(3)
-for n, book in enumerate(books):
+def book_stream():
+    yield from books
+    if '--book-lane-stdin' in args:
+        for line in sys.stdin:
+            book = Path(json.loads(line))
+            record = json.loads(launch_path.read_text())
+            record['books'].append(book.name)
+            launch_path.write_text(json.dumps(record))
+            yield book
+for n, book in enumerate(book_stream()):
+    if mode == 'slow_a' and book.name == 'a':
+        time.sleep(1)
     # RAM limit hit between books: `local --book-lane` stops before taking book b (b never starts)
     if book.name == 'b' and (mode == 'memory_before_b_always' or
                              (mode == 'memory_before_b_thrice' and counter('before_b') < 3)):
@@ -125,12 +137,13 @@ class Cases(LaneTests):
         jobs = self.start(['a', 'b', 'c', 'd'], lane_books=2, concurrency=2)
         self.settled()
         self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys('abcd', '已完成'))
-        self.assertEqual(sorted(l['books'] for l in self.launches()), [['a', 'b'], ['c', 'd']])
+        self.assertEqual(sorted(b for l in self.launches() for b in l['books']), list('abcd'))
+        self.assertEqual(len(self.launches()), 2)
 
     def test_lane_groups_fill_available_parallel_slots(self):
         for count, expected in ((2, [1, 1]), (3, [1, 1, 1]),
-                                (5, [2, 2, 1]), (12, [4, 4, 4]),
-                                (15, [4, 4, 4])):
+                                (5, [1, 1, 1]), (12, [1, 1, 1]),
+                                (15, [1, 1, 1])):
             with self.subTest(books=count):
                 books = [f'book_{count}_{i}' for i in range(count)]
                 jobs = self.start(books, lane_books=4, concurrency=3)
@@ -141,6 +154,24 @@ class Cases(LaneTests):
                                  count - sum(expected))
                 self.settled()
                 self.assertTrue(all(jobs[name]['status'] == '已完成' for name in books))
+
+    def test_idle_lane_claims_fourth_book_before_slow_first_book_finishes(self):
+        jobs = self.start(['a', 'b', 'c', 'd'], lane_books=4, concurrency=3, mode='slow_a')
+        self.pump(lambda: jobs['d']['status'] == '已完成')
+        self.assertIsNone(jobs['a']['lane_event'])
+        self.assertEqual(jobs['a']['status'], '執行中')
+        self.assertIsNot(jobs['a']['process'], jobs['d']['process'])
+        self.settled()
+        self.assertTrue(all(j['status'] == '已完成' for j in jobs.values()))
+        self.assertEqual(sorted(b for launch in self.launches() for b in launch['books']), list('abcd'))
+
+    def test_dynamic_lane_memory_exit_preserves_pending_books(self):
+        jobs = self.start(['a', 'b', 'c', 'd'], lane_books=4, concurrency=3, mode='memory_once')
+        self.settled()
+        self.assertTrue(all(j['status'] == '已完成' for j in jobs.values()))
+        books = [b for launch in self.launches() for b in launch['books']]
+        self.assertEqual({b: books.count(b) for b in 'abcd'}, {'a': 1, 'b': 2, 'c': 1, 'd': 1})
+        self.assertEqual(jobs['b']['memory_requeues'], 1)
 
     def test_book_pipeline_is_enabled_by_default_at_all_batch_sizes(self):
         for count in (1, 2, 3, 4, 5, 6, 7, 12):
@@ -283,7 +314,8 @@ class Cases(LaneTests):
         self.settled()
         jobs = {j['book'].name: j for j in self.window.jobs}
         self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys('abcde', '已完成'))
-        self.assertEqual(sorted(l['books'] for l in self.launches()), [['a', 'b'], ['c', 'd'], ['e']])
+        self.assertEqual(sorted(b for l in self.launches() for b in l['books']), list('abcde'))
+        self.assertEqual(len(self.launches()), 3)
         self.assertTrue(all(l['lane'] and not l['subprocess'] for l in self.launches()))
 
     def test_lane_off_keeps_one_process_per_book(self):

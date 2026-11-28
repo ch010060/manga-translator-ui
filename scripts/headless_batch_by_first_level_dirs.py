@@ -57,6 +57,7 @@ class BatchOptions:
     memory_limit: int | None = None
     memory_percent: int | None = None
     batch_per_restart: int | None = None
+    max_image_height: int = 0
     extra_local_args: tuple[str, ...] = ()
 
 
@@ -181,6 +182,8 @@ def build_local_command(
         command.extend(["--memory-percent", str(options.memory_percent)])
     if options.batch_per_restart is not None:
         command.extend(["--batch-per-restart", str(options.batch_per_restart)])
+    if options.max_image_height:
+        command.extend(["--max-image-height", str(options.max_image_height)])
 
     command.extend(options.extra_local_args)
     return command
@@ -506,6 +509,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Batch Console only: books per persistent lane process (0 = one process per book).",
     )
     parser.add_argument("local_args", nargs=argparse.REMAINDER, help="Extra args after -- are passed to local mode.")
+    parser.add_argument('--max-image-height', type=int, default=0,
+                        help='Maximum processing image height (0 keeps original size).')
     return parser.parse_args(argv)
 
 
@@ -537,6 +542,7 @@ def main(argv: list[str] | None = None) -> int:
         memory_limit=args.memory_limit,
         memory_percent=args.memory_percent,
         batch_per_restart=args.batch_per_restart,
+        max_image_height=args.max_image_height,
         extra_local_args=extra_local_args,
     )
 

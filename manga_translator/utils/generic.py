@@ -1,4 +1,5 @@
 import functools
+import logging
 import os
 from typing import Callable, List, Optional, Tuple
 
@@ -249,7 +250,7 @@ def normalize_pil_image(img: Image.Image, eager: bool = False, apply_exif: bool 
         img.load()
     return img
 
-def open_pil_image(source, eager: bool = False, apply_exif: bool = True) -> Image.Image:
+def open_pil_image(source, eager: bool = False, apply_exif: bool = True, max_height: int = 0) -> Image.Image:
     """
     统一打开图片入口。
 
@@ -263,6 +264,13 @@ def open_pil_image(source, eager: bool = False, apply_exif: bool = True) -> Imag
     except Exception:
         pass
     normalized = normalize_pil_image(image, eager=eager, apply_exif=apply_exif)
+    if max_height > 0 and normalized.height > max_height:
+        original = normalized
+        normalized = _preserve_runtime_image_attrs(original, original.resize(
+            (max(1, round(original.width * max_height / original.height)), max_height),
+            Image.Resampling.LANCZOS))
+        logging.getLogger('manga_translator').info(f'Image height limited: {original.size} -> {normalized.size}')
+        original.close()
     if normalized is not image:
         try:
             image.close()
