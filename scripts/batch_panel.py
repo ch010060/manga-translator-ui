@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
 from pathlib import Path
@@ -44,10 +44,10 @@ LANE_EVENT_PREFIX = '[LANE_EVENT] '  # printed by `local --book-lane`, one JSON 
 LANE_STOP = '__lane__'  # stop reason for a lane leader stopped on behalf of another book
 LANE_MEMORY_REQUEUES = 3  # per book, only when the book was running when the RAM limit stopped the lane
 LANE_MEMORY_STREAK = 5  # consecutive RAM-limit lane exits with no book completed -> stop scheduling
-# Batch Console defaults validated on Windows RTX 5090 (12 books / 226 pages, Sakura server resident):
-# 3 concurrent lanes, 1 page per translation batch, 4 books per persistent lane. GUI-only: the headless
+# Batch Console defaults validated on Windows RTX 5090 with Sakura server resident:
+# 3 concurrent lanes, 1 page per batch, 4 books per lane, internal pipelines enabled. GUI-only: the headless
 # CLI keeps its own parse_args() defaults.
-GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4}
+GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4, 'intra_book_concurrent': True}
 
 
 THEME = {
@@ -1297,11 +1297,7 @@ class Panel(QMainWindow):
             env.insert('PYTHONUNBUFFERED', '1')
             env.insert('PYTHONIOENCODING', 'utf-8')
             process.setProcessEnvironment(env)
-            pending_count = sum(j['status'] == '待處理' for j in self.jobs)
-            options = self.options
-            if active + pending_count < self.concurrent.value():
-                options = replace(options, intra_book_concurrent=True)
-            command = batch.build_local_command(Path(sys.executable), job['book'], options)
+            command = batch.build_local_command(Path(sys.executable), job['book'], self.options)
             if lane_books:
                 at = command.index('-i')
                 command[at + 1:at + 2] = [str(j['book']) for j in group]

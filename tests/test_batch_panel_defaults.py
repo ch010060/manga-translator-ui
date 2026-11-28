@@ -9,14 +9,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 from PyQt6.QtCore import QSettings, QTimer
-from PyQt6.QtWidgets import QApplication, QPushButton, QSpinBox
+from PyQt6.QtWidgets import QApplication, QCheckBox, QPushButton, QSpinBox
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import batch_panel as panel
 
-APPROVED = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4}
-UNCHANGED = {'memory_percent': 95, 'memory_limit': 0, 'batch_per_restart': 0, 'intra_book_concurrent': False,
+APPROVED = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4, 'intra_book_concurrent': True}
+UNCHANGED = {'memory_percent': 95, 'memory_limit': 0, 'batch_per_restart': 0,
              'force': False, 'stall_timeout': 600}
 
 
@@ -66,12 +66,14 @@ class GuiDefaultTests(unittest.TestCase):
         self.window.concurrent.setValue(5)
         self.window.batch_size.setValue(4)
         self.window.advanced['lane_books'] = 0
+        self.window.advanced['intra_book_concurrent'] = False
 
         def reset(dialog):
             button = dialog.findChild(QPushButton, 'reset_batch_defaults')
             self.assertIn('GUI', button.text())
             button.click()
             self.assertEqual(dialog.findChild(QSpinBox, 'lane_books').value(), 4)
+            self.assertTrue(dialog.findChild(QCheckBox, 'intra_book_concurrent').isChecked())
         self.in_dialog(reset)
         snapshot = self.window.batch_settings_snapshot()
         self.assertEqual({k: snapshot[k] for k in APPROVED}, APPROVED)
@@ -81,6 +83,7 @@ class GuiDefaultTests(unittest.TestCase):
         cli = vars(panel.batch.parse_args(['--root', '.']))
         self.assertEqual((cli['concurrency'], cli['batch_size'], cli['lane_books']), (5, 4, 0))
         self.assertTrue(cli['use_subprocess'])
+        self.assertFalse(cli['intra_book_concurrent'])
 
 
 if __name__ == '__main__':
