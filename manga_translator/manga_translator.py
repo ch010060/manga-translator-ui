@@ -1927,11 +1927,11 @@ class MangaTranslator:
         """清理 GPU 显存的辅助方法。
 
         Args:
-            aggressive: 是否执行完整 GC 与激进显存清理（empty_cache/ipc_collect）。
+            aggressive: 是否执行激进清理（empty_cache/ipc_collect）。
                         批次边界与模型卸载后建议 True。
         """
         import gc
-        gc.collect(2 if aggressive else 0)
+        gc.collect()
 
         # 仅在 CUDA 设备下执行显存清理；MPS 目前无等价 empty_cache。
         device_str = str(getattr(self, 'device', ''))

@@ -31,7 +31,7 @@ class OfflineInpainter(CommonInpainter, ModelWrapper):
 
         import torch
 
-        gc.collect(0)
+        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
