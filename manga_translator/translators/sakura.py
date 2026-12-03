@@ -379,16 +379,17 @@ class SakuraTranslator(CommonTranslator):
         self.logger.debug(f'预处理后的查询文本：{queries}')
         return queries
 
-    @classmethod
-    def _max_input_repeat_count(cls, text: str) -> int:
+    @staticmethod
+    def _find_max_repeat(text: str, min_count: int, stop_at: Optional[int] = None) -> Tuple[int, str]:
         """
-        线性扫描原文中可能影响退化阈值的最大连续重复次数，避免禁用提前退出导致的 O(L^3) 阻塞。
+        按余数类线性扫描连续重复子串，动态收紧 pattern_length 上界，避免 O(L^3) 阻塞。
         """
         n = len(text)
-        min_needed = max(2, cls._REPEAT_DETECT_THRESHOLD - 4)  # <=15 不会抬高 max(20, input_max + 5)
+        min_needed = max(2, min_count)
         if n < min_needed:
-            return 0
+            return 0, ""
         best = 0
+        best_pattern = ""
         p = 1
         while p <= n // max(min_needed, best + 1):
             for offset in range(p):
@@ -403,7 +404,18 @@ class SakuraTranslator(CommonTranslator):
                         run = 1
                     if run > best:
                         best = run
+                        best_pattern = chunk
+                        if stop_at is not None and best >= stop_at:
+                            return best, best_pattern
             p += 1
+        return best, best_pattern
+
+    @classmethod
+    def _max_input_repeat_count(cls, text: str) -> int:
+        """
+        计算原文中可能影响退化阈值的最大连续重复次数（<=15 不会抬高 max(20, input_max + 5)）。
+        """
+        best, _ = cls._find_max_repeat(text, max(2, cls._REPEAT_DETECT_THRESHOLD - 4))
         return best
 
     def _compute_repeat_threshold(self, queries: List[str]) -> int:
@@ -492,8 +504,15 @@ class SakuraTranslator(CommonTranslator):
         """
         检测文本中是否存在重复模式。
         """
-        is_repeated, text, count, pattern, actual_threshold = self.detect_and_caculate_repeats(text, threshold, remove_all=False)
-        return is_repeated
+        if len(text) < 2:
+            return False
+        if threshold <= 1:
+            return True
+        count, pattern = self._find_max_repeat(text, threshold, stop_at=threshold)
+        if count >= threshold:
+            self.logger.warning(f"检测到重复模式: {pattern}，重复次数: {count}")
+            return True
+        return False
 
     def _get_repeat_count(self, text: str, threshold: int = _REPEAT_DETECT_THRESHOLD) -> bool:
         """
