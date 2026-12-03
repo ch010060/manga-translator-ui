@@ -1,0 +1,136 @@
+import asyncio
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from openai.types.chat import ChatCompletion
+
+from manga_translator.translators.sakura import SakuraTranslator
+
+
+def _make_translator() -> SakuraTranslator:
+    translator = SakuraTranslator.__new__(SakuraTranslator)
+    translator.logger = logging.getLogger(__name__)
+    translator.api_base = "http://127.0.0.1:8080/v1"
+    translator.temperature = 0.3
+    translator.top_p = 0.3
+    translator.frequency_penalty = 0.1
+    translator._current_style = "default"
+    translator._emoji_pattern = SakuraTranslator.__init__.__globals__["re"].compile(r"[\U00010000-\U0010ffff]")
+    translator._heart_pattern = SakuraTranslator.__init__.__globals__["re"].compile(r"❤")
+    return translator
+
+
+def test_repeat_count_reports_max_below_threshold():
+    translator = _make_translator()
+    assert translator._get_repeat_count("あ" * 15, 20) == 15
+
+
+def test_preprocess_preserves_small_kana_and_flattens_newlines():
+    translator = _make_translator()
+    processed = translator._preprocess_queries(["ガチャッ", "ドキッ", "あっ…", "一行目\n二行目"])
+    assert processed == ["「ガチャッ」", "「ドキッ」", "「あっ…」", "「一行目 二行目」"]
+
+
+def test_split_text_tolerates_outer_and_blank_newlines():
+    translator = _make_translator()
+    assert translator._split_text("\n「甲」\n\n「乙」\r\n") == ["「甲」", "「乙」"]
+
+
+def test_faithful_long_sfx_and_repeated_lines_do_not_trigger_retry():
+    translator = _make_translator()
+    calls = []
+
+    async def fake_handle(prompt):
+        calls.append(prompt)
+        raise AssertionError("Should not retry when translation matches input repeat scale")
+
+    translator._handle_translation_request = fake_handle
+
+    # Long repeated SFX: 25x ゴ -> 25x 轰
+    sfx_queries = ["「" + "ゴ" * 25 + "」", "「大丈夫か！」"]
+    sfx_resp = "「" + "轰" * 25 + "」\n「没事吧！」"
+    assert asyncio.run(translator._check_translation_quality(sfx_queries, sfx_resp)) == [
+        "「" + "轰" * 25 + "」",
+        "「没事吧！」",
+    ]
+    assert calls == []
+
+    # 22 identical short SFX lines
+    repeated_queries = ["「ドキッ」"] * 22
+    repeated_resp = "\n".join(["「噗通。」"] * 22)
+    assert asyncio.run(translator._check_translation_quality(repeated_queries, repeated_resp)) == ["「噗通。」"] * 22
+    assert calls == []
+
+
+def test_align_mismatch_changes_sampling_and_binary_splits():
+    translator = _make_translator()
+    recorded = []
+
+    async def fake_handle(prompt):
+        recorded.append((len(prompt), translator._current_style, translator.temperature, translator.top_p, translator.frequency_penalty))
+        if len(prompt) > 4:
+            # Simulate persistent line drop on large batch
+            return "\n".join(prompt[:-1])
+        return "\n".join(f"译{i}" for i in range(len(prompt)))
+
+    translator._handle_translation_request = fake_handle
+    queries = [f"「台詞{i}」" for i in range(8)]
+    # Initial response drops 1 line
+    result = asyncio.run(translator._check_translation_quality(queries, "\n".join(queries[:-1])))
+
+    assert len(result) == 8
+    # Retry #1 must actually change sampling parameters from default (0.3, 0.3, 0.1)
+    assert recorded[0][0] == 8
+    assert recorded[0][1] == "normal"
+    assert recorded[0][2:] != (0.3, 0.3, 0.1)
+    # Then binary split into 4 + 4 (only 2 more calls, not 8 single-line calls!)
+    assert [r[0] for r in recorded] == [8, 4, 4]
+
+
+def test_repeat_degeneration_escalates_params_before_split():
+    translator = _make_translator()
+    recorded = []
+
+    async def fake_handle(prompt):
+        recorded.append((translator._current_style, translator.temperature, translator.frequency_penalty))
+        if translator._current_style == "aggressive":
+            return "「正常译文」\n「第二句」"
+        return "「啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊」\n「第二句」"
+
+    translator._handle_translation_request = fake_handle
+    queries = ["「原文一」", "「原文二」"]
+    bad_resp = "「啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊」\n「第二句」"
+    result = asyncio.run(translator._check_translation_quality(queries, bad_resp))
+
+    assert result == ["「正常译文」", "「第二句」"]
+    assert len(recorded) == 2
+    assert recorded[0][0] == "normal"
+    assert recorded[1][0] == "aggressive"
+    assert recorded[1][2] > recorded[0][2] > 0.1
+
+
+def test_request_disables_openai_sdk_internal_retries():
+    translator = SakuraTranslator()
+    response = ChatCompletion(
+        id="test", created=0, model="sakura", object="chat.completion",
+        choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "「测试」"}}],
+    )
+    init_kwargs = {}
+
+    class Client:
+        def __init__(self, **kwargs):
+            init_kwargs.update(kwargs)
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response)))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    with patch("manga_translator.translators.sakura.openai.AsyncOpenAI", Client):
+        out = asyncio.run(translator._request_translation(["「テスト」"]))
+
+    assert out == "「测试」"
+    assert init_kwargs.get("max_retries") == 0

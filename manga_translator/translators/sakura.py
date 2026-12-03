@@ -7,7 +7,7 @@ except ImportError:
     openai = None
 import asyncio
 import logging
-from typing import Callable, List, Tuple
+from typing import Callable, List, Optional, Tuple
 
 from .common import CommonTranslator, validate_openai_response
 from .keys import SAKURA_API_BASE, SAKURA_DICT_PATH
@@ -216,7 +216,7 @@ class SakuraTranslator(CommonTranslator):
         self.temperature = 0.3
         self.top_p = 0.3
         self.frequency_penalty = 0.1
-        self._current_style = "precise"
+        self._current_style = "default"
         self._emoji_pattern = re.compile(r'[\U00010000-\U0010ffff]')
         self._heart_pattern = re.compile(r'❤')
         self.sakura_dict = SakuraDict(self.get_dict_path(), self.logger)
@@ -230,8 +230,8 @@ class SakuraTranslator(CommonTranslator):
         返回值: (是否重复, 去除重复后的文本, 重复次数, 重复模式)
         """
         repeated = False
-        count = 0
-        pattern = ""
+        max_count = 0
+        max_pattern = ""
         counts = []
         for pattern_length in range(1, len(s) // 2 + 1):
             i = 0
@@ -246,9 +246,14 @@ class SakuraTranslator(CommonTranslator):
                     else:
                         break
                 counts.append(count)
+                if count > max_count:
+                    max_count = count
+                    max_pattern = pattern
                 if count >= threshold:
                     self.logger.warning(f"检测到重复模式: {pattern}，重复次数: {count}")
                     repeated = True
+                    max_count = count
+                    max_pattern = pattern
                     if remove_all:
                         s = s[:i + pattern_length] + s[j:]
                     break
@@ -265,7 +270,7 @@ class SakuraTranslator(CommonTranslator):
         # 根据默认阈值和众数计算实际阈值
         actual_threshold = max(threshold, mode_count)
 
-        return repeated, s, count, pattern, actual_threshold
+        return repeated, s, max_count, max_pattern, actual_threshold
 
     @staticmethod
     def enlarge_small_kana(text, ignore=''):
@@ -335,11 +340,13 @@ class SakuraTranslator(CommonTranslator):
 
     def _split_text(self, text: str) -> List[str]:
         """
-        将字符串按换行符分割为列表。
+        将字符串按换行符分割为列表，忽略首尾多余换行与空行。
         """
         if isinstance(text, list):
             return text
-        return text.split('\n')
+        lines = text.replace('\r\n', '\n').replace('\r', '\n').strip('\n').split('\n')
+        non_empty = [line for line in lines if line.strip()]
+        return non_empty if non_empty else lines
 
     def _normalize_response_text(self, response) -> str:
         """
@@ -363,47 +370,94 @@ class SakuraTranslator(CommonTranslator):
 
     def _preprocess_queries(self, queries: List[str]) -> List[str]:
         """
-        预处理查询文本,去除emoji,替换特殊字符,并添加「」标记。
+        预处理查询文本,去除emoji与单框内换行,替换特殊字符,并添加「」标记。
         """
-        queries = [self.enlarge_small_kana(query) for query in queries]
+        queries = [re.sub(r'[\r\n]+', ' ', query).strip() for query in queries]
         queries = [self._emoji_pattern.sub('', query) for query in queries]
         queries = [self._heart_pattern.sub('♥', query) for query in queries]
         queries = [f'「{query}」' for query in queries]
         self.logger.debug(f'预处理后的查询文本：{queries}')
         return queries
 
-    async def _check_translation_quality(self, queries: List[str], response: str) -> List[str]:
+    def _compute_repeat_threshold(self, queries: List[str]) -> int:
         """
-        检查翻译结果的质量,包括重复和行数对齐问题,如果存在问题则尝试重新翻译或返回原始文本。
+        根据原文单行重复与连续相同行数计算退化判定阈值，避免如实翻译长重复拟声词被误判。
         """
-        async def _retry_translation(queries: List[str], check_func: Callable[[str], bool], error_message: str) -> str:
-            styles = ["precise", "normal", "aggressive", ]
-            for i in range(self._RETRY_ATTEMPTS):
-                self._set_gpt_style(styles[i])
+        line_max = max((self._get_repeat_count(q, len(q) + 1) for q in queries), default=0)
+        max_consec_lines = 0
+        run = 0
+        prev_q = None
+        for q in queries:
+            run = run + 1 if q == prev_q else 1
+            prev_q = q
+            if run > max_consec_lines:
+                max_consec_lines = run
+        input_max = max(line_max, max_consec_lines)
+        if input_max >= self._REPEAT_DETECT_THRESHOLD:
+            self.logger.warning(f'请求内容本身含有超过默认阈值{self._REPEAT_DETECT_THRESHOLD}的重复内容（最大连续重复：{input_max}）。')
+        return max(self._REPEAT_DETECT_THRESHOLD, input_max + 5)
+
+    async def _split_and_translate(self, queries: List[str]) -> List[str]:
+        """
+        二分拆批翻译，将 O(N) 逐行退化收敛为 O(log N) 拆批。
+        """
+        if len(queries) <= 1:
+            return await self._translate_single_lines(queries)
+        mid = len(queries) // 2
+        results: List[str] = []
+        for part in (queries[:mid], queries[mid:]):
+            self._set_gpt_style("default")
+            resp = self._normalize_response_text(await self._handle_translation_request(part))
+            results.extend(await self._check_translation_quality(part, resp, allow_retry=False))
+        return results
+
+    async def _check_translation_quality(self, queries: List[str], response: str, allow_retry: bool = True) -> List[str]:
+        """
+        检查翻译结果的质量,包括重复和行数对齐问题,如果存在问题则尝试重新翻译或二分拆批。
+        """
+        async def _retry_translation(
+            queries: List[str],
+            check_func: Callable[[str], bool],
+            error_message: str,
+            styles: Tuple[str, ...],
+        ) -> Optional[str]:
+            for i, style in enumerate(styles):
+                self._set_gpt_style(style)
                 self.logger.warning(f'{error_message} 尝试次数: {i + 1}。当前参数风格：{self._current_style}。')
-                response = await self._handle_translation_request(queries)
-                if not check_func(response):
-                    return response
+                retry_resp = self._normalize_response_text(await self._handle_translation_request(queries))
+                if not check_func(retry_resp):
+                    return retry_resp
             return None
 
-        # 检查请求内容是否含有超过默认阈值的重复内容
-        if self._detect_repeats(''.join(queries), self._REPEAT_DETECT_THRESHOLD):
-            self.logger.warning(f'请求内容本身含有超过默认阈值{self._REPEAT_DETECT_THRESHOLD}的重复内容。')
-
-        # 根据译文众数和默认阈值计算实际阈值
-        actual_threshold = max(max(self._get_repeat_count(query) for query in queries), self._REPEAT_DETECT_THRESHOLD)
+        actual_threshold = self._compute_repeat_threshold(queries)
 
         if self._detect_repeats(response, actual_threshold):
-            response = await _retry_translation(queries, lambda r: self._detect_repeats(r, actual_threshold), f'检测到大量重复内容（当前阈值：{actual_threshold}），疑似模型退化，重新翻译。')
+            if allow_retry:
+                response = await _retry_translation(
+                    queries,
+                    lambda r: self._detect_repeats(r, actual_threshold),
+                    f'检测到大量重复内容（当前阈值：{actual_threshold}），疑似模型退化，重新翻译。',
+                    ("normal", "aggressive"),
+                )
+            else:
+                response = None
             if response is None:
-                self.logger.warning(f'疑似模型退化，尝试{self._RETRY_ATTEMPTS}次仍未解决，进行单行翻译。')
-                return await self._translate_single_lines(queries)
+                self.logger.warning('疑似模型退化，拆批重新翻译。')
+                return await self._split_and_translate(queries)
 
         if not self._check_align(queries, response):
-            response = await _retry_translation(queries, lambda r: not self._check_align(queries, r), '因为检测到原文与译文行数不匹配，重新翻译。')
+            if allow_retry:
+                response = await _retry_translation(
+                    queries,
+                    lambda r: not self._check_align(queries, r) or self._detect_repeats(r, actual_threshold),
+                    '因为检测到原文与译文行数不匹配，重新翻译。',
+                    ("normal",),
+                )
+            else:
+                response = None
             if response is None:
-                self.logger.warning(f'原文与译文行数不匹配，尝试{self._RETRY_ATTEMPTS}次仍未解决，进行单行翻译。')
-                return await self._translate_single_lines(queries)
+                self.logger.warning('原文与译文行数不匹配，拆批重新翻译。')
+                return await self._split_and_translate(queries)
 
         return self._split_text(response)
 
@@ -437,8 +491,9 @@ class SakuraTranslator(CommonTranslator):
         """
         translations = []
         for query in queries:
-            response = await self._handle_translation_request(query)
-            if self._detect_repeats(response):
+            response = self._normalize_response_text(await self._handle_translation_request(query)).strip()
+            threshold = max(self._REPEAT_DETECT_THRESHOLD, self._get_repeat_count(query, len(query) + 1) + 5)
+            if self._detect_repeats(response, threshold):
                 self.logger.warning(f"单行翻译结果存在重复内容: {response}，返回原文。")
                 translations.append(query)
             else:
@@ -527,9 +582,9 @@ class SakuraTranslator(CommonTranslator):
         gpt_dict_raw_text = self.sakura_dict.get_dict_str()
         self.logger.debug(f"Sakura Dict: {gpt_dict_raw_text}")
         if gpt_dict_raw_text:
-            user_prompt = f"根据以下术语表：\n{gpt_dict_raw_text}\n将下面的日文文本根据上述术语表的对应关系和注释翻译成中文：{raw_text}"
+            user_prompt = f"根据以下术语表：\n{gpt_dict_raw_text}\n将下面的日文文本根据上述术语表的对应关系和注释翻译成中文：\n{raw_text}"
         else:
-            user_prompt = f"将下面的日文文本翻译成中文：{raw_text}"
+            user_prompt = f"将下面的日文文本翻译成中文：\n{raw_text}"
         messages = [
             {
                 "role": "system",
@@ -541,7 +596,8 @@ class SakuraTranslator(CommonTranslator):
             }
         ]
         # The cached translator can outlive the pipeline worker's event loop.
-        async with openai.AsyncOpenAI(base_url=self.api_base, api_key="sk-114514") as client:
+        # Disable SDK-level retries so _handle_translation_request is the single retry owner.
+        async with openai.AsyncOpenAI(base_url=self.api_base, api_key="sk-114514", max_retries=0) as client:
             response = await client.chat.completions.create(
                 model="sukinishiro",
                 messages=messages,
@@ -570,15 +626,20 @@ class SakuraTranslator(CommonTranslator):
         if self._current_style == style_name:
             return
         self._current_style = style_name
-        if style_name == "precise":
+        if style_name == "default":
+            temperature, top_p = 0.3, 0.3
+            frequency_penalty = 0.1
+        elif style_name == "precise":
             temperature, top_p = 0.1, 0.3
             frequency_penalty = 0.05
         elif style_name == "normal":
-            temperature, top_p = 0.3, 0.3
-            frequency_penalty = 0.2
+            temperature, top_p = 0.45, 0.6
+            frequency_penalty = 0.25
         elif style_name == "aggressive":
-            temperature, top_p = 0.3, 0.3
-            frequency_penalty = 0.3
+            temperature, top_p = 0.6, 0.75
+            frequency_penalty = 0.45
+        else:
+            return
 
         self.temperature = temperature
         self.top_p = top_p
