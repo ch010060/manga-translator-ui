@@ -6,7 +6,7 @@
 
 ## TL;DR
 
-透過真實 `llama-server` runtime 實測，確認造成 SakuraLLM 反覆重送的根因全在 `SakuraTranslator` 品質重試鏈與 HTTP 雙重重試，並額外抓到 `enlarge_small_kana` 導致日文狀聲詞大面積誤翻。修正後，11 類漫畫場景共 160 筆實測全部一次對齊完成（**11/11 頁、0 次重送**），原有重送爆炸案例（38 次、26 次、7 次）皆收斂至 1～2 次。
+透過真實 `llama-server` runtime 實測，確認 SakuraLLM 多個反覆重送來源位於 `SakuraTranslator` 品質重試鏈與 HTTP 雙重重試，並額外抓到 `enlarge_small_kana` 導致日文狀聲詞大面積誤翻。修正後，11 類漫畫場景共 160 筆實測全部一次對齊完成（**11/11 頁、0 次重送**），原有重送爆炸案例（38 次、26 次、7 次）皆收斂至 1～2 次。
 
 ## 實證根因（修改前）
 
@@ -21,7 +21,7 @@
 ## 本次最小修正
 
 1. **修正風格初始化與重試參數**：`__init__` 改為 `_current_style="default"`（`T=0.3, P=0.3, FP=0.1`）；`normal`（`0.45 / 0.6 / 0.25`）與 `aggressive`（`0.6 / 0.75 / 0.45`）真正改變取樣。
-2. **二分拆批（`_split_and_translate`）取代逐行退化**：行數不匹配改為重試 1 次後二分拆批（$O(\log N)$）；重複退化重試 `normal → aggressive` 後仍未解再二分拆批。
+2. **二分拆批（`_split_and_translate`）取代逐行退化**：行數不匹配改為重試 1 次後二分拆批；重複退化重試 `normal → aggressive` 後仍未解再二分拆批。遞迴深度為 O(log N)，總請求為 O(N)。
 3. **修正重複計數與閾值（`_compute_repeat_threshold`）**：`detect_and_caculate_repeats` 回傳真實 `max_count`；閾值取 `max(20, max(單行最大重複, 連續相同行數) + 5)`。
 4. **換行容錯與停止放大假名**：`_preprocess_queries` 壓平單框內 `\r`/`\n` 並移除 `enlarge_small_kana` 呼叫（保留靜態方法不刪）；`_split_text` 正規化並忽略首尾換行與空行；`user_prompt` 補上 `\n{raw_text}`。
 5. **單一重試所有權**：`openai.AsyncOpenAI(..., max_retries=0)`。
@@ -62,6 +62,22 @@ python -m pytest tests\test_sakura_repeats.py tests\test_sakura_client_lifecycle
 - [ ] 單元測試全數通過（預期 13 passed）。
 - [ ] 用 Batch Console 跑 1～2 本真實漫畫（含大量狀聲詞），檢查 `result\batch_logs\*.log` 中 `行数不匹配`、`检测到大量重复内容`、`拆批重新翻译` 頻率。
 - [ ] 目視抽檢譯文品質，確認停用 `enlarge_small_kana` 在真實 OCR 輸出下無負面回歸。
+
+## Windows 請求預算補強（2026-12-03）
+
+- 每次 `_translate` 的初次請求、品質重試與所有拆批，共用最多 **N + 4 次邏輯翻譯請求**（N 為原始批次框數），不因遞迴子批重設預算。
+- 單筆品質檢查失敗不再重新請求；預算耗盡時保留已完成譯文，未完成部分依原索引返回原文並記錄警告。這保證收斂與筆數對齊，不代表全部已成功翻譯。
+- 此上限不等於 HTTP POST 上限：`_handle_translation_request` 仍有連線／伺服器／限速／逾時重試，`CommonTranslator` 的外層無效譯文重跑亦另計。
+- Windows 完整環境回歸測試：**23 passed**，涵蓋 1／2／8／16 框、持續錯位／重複退化、預算重設與保留部分完成結果。
+
+| 16 框持續失敗模擬 | 原 main | PR 補強前 | 補強後 |
+|---|---:|---:|---:|
+| 每次只回單行 | 20 | 32 | 20 |
+| 每次回傳重複退化內容 | 20 | 49 | 20 |
+
+本地 HTTP 503 server 驗證維持 3 次 POST（原 main 為 9 次），耗盡後仍採既有返回原文行為。
+
+從原始單本 log 擷取 7 組共 103 框，以相同 Windows Sakura server 重播：原 main 共 40 次請求／29.618 秒，補強版共 10 次／7.895 秒，全部筆數對齊且沒有空輸出。每組只測一輪、模型非固定種子，不能將此數字視為保證加速；這是翻譯層重播，未重新跑整本 OCR／修補／渲染或完成人工譯文品質驗收。
 
 ## Rollback
 

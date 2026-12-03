@@ -7,6 +7,7 @@ except ImportError:
     openai = None
 import asyncio
 import logging
+from dataclasses import dataclass
 from typing import Callable, List, Optional, Tuple
 
 from .common import CommonTranslator, validate_openai_response
@@ -188,6 +189,11 @@ class SakuraDict():
         else:
             self.logger.warning(f"未知的字典类型: {dic_path}")
         return self.dict_str
+
+
+@dataclass
+class _QualityRequestBudget:
+    remaining: int
 
 
 class SakuraTranslator(CommonTranslator):
@@ -436,24 +442,35 @@ class SakuraTranslator(CommonTranslator):
             self.logger.warning(f'请求内容本身含有超过默认阈值{self._REPEAT_DETECT_THRESHOLD}的重复内容（最大连续重复：{input_max}）。')
         return max(self._REPEAT_DETECT_THRESHOLD, input_max + 5)
 
-    async def _split_and_translate(self, queries: List[str]) -> List[str]:
+    async def _split_and_translate(self, queries: List[str], budget: _QualityRequestBudget) -> List[str]:
         """
-        二分拆批翻译，将 O(N) 逐行退化收敛为 O(log N) 拆批。
+        二分拆批深度为 O(log N)，总请求受原始批次共享预算限制。
         """
         if len(queries) <= 1:
-            return await self._translate_single_lines(queries)
+            self.logger.warning('单行翻译质量检查失败，返回原文，不重复请求。')
+            return queries
         mid = len(queries) // 2
         results: List[str] = []
         for part in (queries[:mid], queries[mid:]):
+            if budget.remaining <= 0:
+                self.logger.warning('翻译质量请求预算已用尽，未处理子批返回原文。')
+                results.extend(part)
+                continue
             self._set_gpt_style("default")
+            budget.remaining -= 1
             resp = self._normalize_response_text(await self._handle_translation_request(part))
-            results.extend(await self._check_translation_quality(part, resp, allow_retry=False))
+            results.extend(await self._check_translation_quality(part, resp, allow_retry=False, budget=budget))
         return results
 
-    async def _check_translation_quality(self, queries: List[str], response: str, allow_retry: bool = True) -> List[str]:
+    async def _check_translation_quality(self, queries: List[str], response: str, allow_retry: bool = True,
+                                         budget: Optional[_QualityRequestBudget] = None) -> List[str]:
         """
         检查翻译结果的质量,包括重复和行数对齐问题,如果存在问题则尝试重新翻译或二分拆批。
         """
+        if budget is None:
+            # Match the old N single-line + retry allowance, excluding the initial request.
+            budget = _QualityRequestBudget(len(queries) + self._RETRY_ATTEMPTS)
+
         async def _retry_translation(
             queries: List[str],
             check_func: Callable[[str], bool],
@@ -461,8 +478,11 @@ class SakuraTranslator(CommonTranslator):
             styles: Tuple[str, ...],
         ) -> Optional[str]:
             for i, style in enumerate(styles):
+                if budget.remaining <= 0:
+                    return None
                 self._set_gpt_style(style)
                 self.logger.warning(f'{error_message} 尝试次数: {i + 1}。当前参数风格：{self._current_style}。')
+                budget.remaining -= 1
                 retry_resp = self._normalize_response_text(await self._handle_translation_request(queries))
                 if not check_func(retry_resp):
                     return retry_resp
@@ -471,7 +491,7 @@ class SakuraTranslator(CommonTranslator):
         actual_threshold = self._compute_repeat_threshold(queries)
 
         if self._detect_repeats(response, actual_threshold):
-            if allow_retry:
+            if allow_retry and len(queries) > 1:
                 response = await _retry_translation(
                     queries,
                     lambda r: self._detect_repeats(r, actual_threshold),
@@ -482,10 +502,10 @@ class SakuraTranslator(CommonTranslator):
                 response = None
             if response is None:
                 self.logger.warning('疑似模型退化，拆批重新翻译。')
-                return await self._split_and_translate(queries)
+                return await self._split_and_translate(queries, budget)
 
         if not self._check_align(queries, response):
-            if allow_retry:
+            if allow_retry and len(queries) > 1:
                 response = await _retry_translation(
                     queries,
                     lambda r: not self._check_align(queries, r) or self._detect_repeats(r, actual_threshold),
@@ -496,7 +516,7 @@ class SakuraTranslator(CommonTranslator):
                 response = None
             if response is None:
                 self.logger.warning('原文与译文行数不匹配，拆批重新翻译。')
-                return await self._split_and_translate(queries)
+                return await self._split_and_translate(queries, budget)
 
         return self._split_text(response)
 

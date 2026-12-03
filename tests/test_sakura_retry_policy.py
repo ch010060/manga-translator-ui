@@ -4,9 +4,10 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from openai.types.chat import ChatCompletion
 
-from manga_translator.translators.sakura import SakuraTranslator
+from manga_translator.translators.sakura import SakuraTranslator, _QualityRequestBudget
 
 
 def _make_translator() -> SakuraTranslator:
@@ -19,6 +20,7 @@ def _make_translator() -> SakuraTranslator:
     translator._current_style = "default"
     translator._emoji_pattern = SakuraTranslator.__init__.__globals__["re"].compile(r"[\U00010000-\U0010ffff]")
     translator._heart_pattern = SakuraTranslator.__init__.__globals__["re"].compile(r"❤")
+    translator.sakura_dict = SimpleNamespace(get_dict_str=lambda: '')
     return translator
 
 
@@ -164,3 +166,39 @@ def test_repeat_threshold_exact_and_fast_on_long_repetitive_input():
     assert translator._compute_repeat_threshold([non_rep]) == 20
     assert asyncio.run(translator._check_translation_quality([non_rep], non_rep)) == [non_rep]
     assert time.perf_counter() - t1 < 0.2
+
+
+@pytest.mark.parametrize('count', [1, 2, 8, 16])
+@pytest.mark.parametrize('response', ['译', '啊' * 25])
+def test_persistent_failure_has_shared_request_limit(count, response):
+    translator = _make_translator()
+    calls = []
+
+    async def fake_handle(prompt):
+        calls.append(prompt)
+        return response
+
+    translator._handle_translation_request = fake_handle
+    queries = [f'原文{i}' for i in range(count)]
+    for _ in range(2):
+        before = len(calls)
+        output = asyncio.run(translator._translate('JPN', 'CHS', queries))
+        assert len(output) == count
+        assert len(calls) - before <= count + translator._RETRY_ATTEMPTS + 1
+        if response == '译':
+            assert all(value in ('译', source) for value, source in zip(output, queries))
+        else:
+            assert output == queries
+    if count == 1:
+        assert len(calls) == 2  # One initial request per batch, no singleton resend.
+
+
+def test_split_budget_preserves_completed_results_and_remaining_indices():
+    translator = _make_translator()
+    translator._handle_translation_request = AsyncMock(return_value='「译甲」\n「译乙」')
+    queries = ['「甲」', '「乙」', '「丙」', '「丁」']
+    budget = _QualityRequestBudget(1)
+    output = asyncio.run(translator._split_and_translate(queries, budget))
+    assert output == ['「译甲」', '「译乙」', '「丙」', '「丁」']
+    assert translator._handle_translation_request.await_count == 1
+    assert budget.remaining == 0
