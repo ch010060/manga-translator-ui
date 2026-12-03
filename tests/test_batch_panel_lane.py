@@ -37,6 +37,8 @@ def counter(name):
     path.write_text(str(n + 1))
     return n
 def event(book, **extra):
+    if mode == 'fallback' and book.name == 'a':
+        extra.update(warnings=1, warning_pages=[str(book / '001.png')])
     print('[LANE_EVENT] ' + json.dumps(dict({'event': 'book_done', 'book': str(book), 'error': None, 'success': 2,
                                              'failed': 0, 'skipped': 0, 'total': 2}, **extra)), flush=True)
 def lane_exit(remaining):
@@ -119,6 +121,16 @@ LaneTests.launches = launches
 
 
 class Cases(LaneTests):
+    def test_source_fallback_visible_after_lane_finishes(self):
+        jobs = self.start(['a', 'b'], lane_books=2, mode='fallback')
+        self.settled()
+        self.window.tick()
+        self.assertEqual(jobs['a']['status'], '已完成')
+        self.assertIn('1 頁需檢查', self.window.table.item(0, 1).text())
+        self.assertIn('001.png', self.window.table.item(0, 1).toolTip())
+        self.assertEqual(self.window.table.item(1, 1).text(), '已完成')
+        self.assertIn('部分翻譯需檢查', self.window.completion_text)
+
     def start(self, books, lane_books, concurrency=1, mode='normal', force=False):
         for name in books:
             self.book(name)

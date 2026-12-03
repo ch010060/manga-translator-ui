@@ -464,6 +464,7 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
     batch_size = cli_config.get('batch_size', 3)
     total_images = len(file_paths_with_configs)
     batch_error = None
+    warning_pages = []
     total_batches = (total_images + batch_size - 1) // batch_size if batch_size > 0 else 1
     
     print(f"\n📊 批量处理模式：共 {total_images} 张图片，分 {total_batches} 个批次处理")
@@ -568,6 +569,9 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
         
         for ctx in contexts:
             if ctx:
+                if getattr(ctx, 'translation_warning', None):
+                    warning_pages.append(ctx.image_name)
+                    print(f"⚠️ 翻译需检查: {ctx.image_name} - {ctx.translation_warning}")
                 # 检查是否有翻译错误
                 if hasattr(ctx, 'translation_error') and ctx.translation_error:
                     failed_count += 1
@@ -590,6 +594,8 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
         
         if failed_count > 0:
             print(f"\n⚠️ 批量翻译完成：成功 {success_count}/{total_images} 张，失败 {failed_count}/{total_images} 张")
+        elif warning_pages:
+            print(f"\n⚠️ 批量处理完成：输出 {success_count}/{total_images} 张，{len(warning_pages)} 张翻译需检查（含原文回退）")
         else:
             print(f"\n✅ 批量翻译完成：成功 {success_count}/{total_images} 张")
         print(f"💾 文件已保存到：{final_output_dir}")
@@ -612,6 +618,8 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
     else:
         print(f"✅ 成功: {success_count}")
     print(f"❌ 失败: {failed_count}")
+    if warning_pages:
+        print(f"⚠️ 翻译需检查（含原文回退）: {len(warning_pages)} 张")
     print(f"📊 总计: {len(all_files)}")
     print(f"{'='*60}")
     
@@ -631,6 +639,7 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
         print(f"\n⚠️  输出目录不存在: {final_output_dir}")
     print()
     return {'success': success_count, 'failed': failed_count, 'skipped': skipped_count,
+            'warnings': len(warning_pages), 'warning_pages': warning_pages,
             'total': len(all_files), 'translator': translator, 'error': batch_error}
 
 
@@ -695,7 +704,8 @@ async def run_book_lane(args, config_service, verbose=False, overwrite=False):
                 translator.end_book()
         event = {'event': 'book_done', 'book': os.path.abspath(book), 'error': error,
                  'interrupted': interrupted,
-                 **{k: stats.get(k, 0) for k in ('success', 'failed', 'skipped', 'total')}}
+                  'warning_pages': stats.get('warning_pages', []),
+                  **{k: stats.get(k, 0) for k in ('success', 'failed', 'skipped', 'total', 'warnings')}}
         failed_books += bool(error or event['failed'])
         emit(event)
         if interrupted:

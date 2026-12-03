@@ -448,13 +448,13 @@ class SakuraTranslator(CommonTranslator):
         """
         if len(queries) <= 1:
             self.logger.warning('单行翻译质量检查失败，返回原文，不重复请求。')
-            return queries
+            return self._source_fallback(queries, '单行质量检查失败')
         mid = len(queries) // 2
         results: List[str] = []
         for part in (queries[:mid], queries[mid:]):
             if budget.remaining <= 0:
                 self.logger.warning('翻译质量请求预算已用尽，未处理子批返回原文。')
-                results.extend(part)
+                results.extend(self._source_fallback(part, '质量请求预算耗尽'))
                 continue
             self._set_gpt_style("default")
             budget.remaining -= 1
@@ -561,7 +561,7 @@ class SakuraTranslator(CommonTranslator):
             threshold = max(self._REPEAT_DETECT_THRESHOLD, self._max_input_repeat_count(query) + 5)
             if self._detect_repeats(response, threshold):
                 self.logger.warning(f"单行翻译结果存在重复内容: {response}，返回原文。")
-                translations.append(query)
+                translations.extend(self._source_fallback([query], '单行质量检查失败'))
             else:
                 translations.append(response)
         return translations
@@ -576,7 +576,14 @@ class SakuraTranslator(CommonTranslator):
             new_texts.append(text)
         return new_texts
 
+    def _source_fallback(self, queries: List[str], reason: str) -> List[str]:
+        if not hasattr(self, '_fallback_reasons'):
+            self._fallback_reasons = set()
+        self._fallback_reasons.add(reason)
+        return queries
+
     async def _translate(self, from_lang: str, to_lang: str, queries: List[str], ctx=None) -> List[str]:
+        self._fallback_reasons = set()
         self.logger.debug(f'Temperature: {self.temperature}, TopP: {self.top_p}')
         self.logger.debug(f'原文： {queries}')
         text_prompt = '\n'.join(queries)
@@ -593,6 +600,11 @@ class SakuraTranslator(CommonTranslator):
         # 检查翻译结果是否存在重复或行数不匹配的问题
         translations = await self._check_translation_quality(queries, response)
 
+        if self._fallback_reasons:
+            warning = 'Sakura 翻译未完全成功，部分内容返回原文：' + '、'.join(sorted(self._fallback_reasons))
+            if ctx is not None:
+                ctx.translation_warning = warning
+            self.logger.warning(f'{getattr(ctx, "image_name", "未知页面")}: {warning}')
         return self._delete_quotation_mark(translations)
 
     async def _handle_translation_request(self, prompt) -> str:
@@ -623,8 +635,8 @@ class SakuraTranslator(CommonTranslator):
                 if server_error_attempt >= self._RETRY_ATTEMPTS:
                     self.logger.error(f'Sakura API请求失败。错误信息： {e}')
                     if isinstance(prompt, list):
-                        return "\n".join(prompt)
-                    return str(prompt)
+                        return "\n".join(self._source_fallback(prompt, 'API 请求失败'))
+                    return self._source_fallback([str(prompt)], 'API 请求失败')[0]
                 self.logger.warning(f'Sakura因服务器错误而进行重试。尝试次数： {server_error_attempt}，错误信息： {e}')
 
         return response

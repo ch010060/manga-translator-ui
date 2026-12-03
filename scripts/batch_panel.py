@@ -1632,6 +1632,8 @@ class Panel(QMainWindow):
             title, color, background = '批次結束，部分工作失敗', '#ffacb4', '#43232d'
         elif self.batch_stopped:
             title, color, background = '工作已停止', '#ffd08c', '#423321'
+        elif any((j.get('lane_event') or {}).get('warnings') for j in self.run_jobs):
+            title, color, background = '處理完成，部分翻譯需檢查（含原文回退）', '#ffd08c', '#423321'
         else:
             title, color, background = '全部翻譯完成', '#9aefbc', '#173c2b'
         self.completion_text = (f'{title}   |   {completed} / {metrics["books"]} 本完成'
@@ -1709,13 +1711,19 @@ class Panel(QMainWindow):
         # Queue wording is display-only; scheduling still uses the original raw status.
         display = ('排隊中' if (status == '待處理' and self.lifecycle == Lifecycle.RUNNING) or job.get('lane_waiting')
                    else status)
+        warnings = (job.get('lane_event') or {}).get('warnings', 0)
+        if status == '已完成' and warnings:
+            display = f'已完成（{warnings} 頁需檢查）'
         item = self.table.item(row, 1)
         if item.text() != display or item.data(Qt.ItemDataRole.UserRole) != status:
             icon, tone = STATUS_PRESENTATION.get(display, ('clock', 'muted'))
+            if status == '已完成' and warnings:
+                icon, tone = 'error', 'warning'
             item.setText(display)
             item.setIcon(action_icon(icon, THEME[tone]))
             item.setForeground(QColor(THEME[tone]))
             item.setData(Qt.ItemDataRole.UserRole, status)
+        item.setToolTip('\n'.join((job.get('lane_event') or {}).get('warning_pages', [])))
         done, total = min(job['done'], job['total']), job['total']
         progress = self.table.item(row, 2)
         value = (done, total, status)

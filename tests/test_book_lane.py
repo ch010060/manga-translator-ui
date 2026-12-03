@@ -5,12 +5,94 @@ import json
 import io
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from manga_translator.mode import local
 
 
+def test_real_sakura_fallback_reaches_cli_statistics(tmp_path, capsys):
+    import httpx
+    import openai
+    from PIL import Image
+    import manga_translator
+    from manga_translator.args import create_parser
+    from manga_translator.translators.sakura import SakuraTranslator
+    from manga_translator.utils import Context
+    from manga_translator.manga_translator import MangaTranslator
+    from desktop_qt_ui.services.config_service import ConfigService
+
+    class Translator:
+        def __init__(self, params=None):
+            pass
+
+        def set_cancel_check_callback(self, callback):
+            pass
+
+        async def translate_batch(self, images, **kwargs):
+            backend = MangaTranslator.__new__(MangaTranslator)
+            backend.ignore_errors = False
+            backend.all_page_translations = []
+            backend._check_cancelled = lambda: None
+            backend._report_progress = mock.AsyncMock()
+            backend._load_and_prepare_prompts = mock.AsyncMock(side_effect=lambda config, ctx: ctx)
+            backend._apply_post_translation_processing = mock.AsyncMock(side_effect=lambda ctx, config: ctx.text_regions)
+            backend._build_page_context_entries = lambda ctx: []
+            backend._prune_context_history = lambda: None
+            backend._should_filter_identical_translation = lambda *args: False
+
+            async def translate_texts(texts, config, ctx, *args, **kwargs):
+                sakura = SakuraTranslator()
+                sakura._request_translation = mock.AsyncMock(side_effect=openai.APIConnectionError(
+                    request=httpx.Request('POST', 'http://test/v1')))
+                return await sakura.translate('JPN', 'CHS', texts, ctx=ctx)
+
+            backend._batch_translate_texts = translate_texts
+            contexts = []
+            for image, config in images:
+                ctx = Context()
+                ctx.image_name = str(image) if isinstance(image, str) else image.name
+                ctx.text_regions = [types.SimpleNamespace(text='テスト')]
+                config.translator.enable_post_translation_check = False
+                translated = await backend._batch_translate_contexts([(ctx, config)], batch_size=1)
+                assert translated[0][0] is ctx
+                assert ctx.text_regions[0].translation == 'テスト'
+                ctx.success = True  # Saved image can succeed while translation used source fallback.
+                contexts.append(ctx)
+            return contexts
+
+    book = tmp_path / 'book'
+    book.mkdir()
+    Image.new('RGB', (8, 8)).save(book / 'page.png')
+    args = create_parser().parse_args(['local', '-i', str(book), '--save-to-source-dir',
+                                      '--source-result-dir', 'result', '--no-recursive'])
+    with mock.patch.object(manga_translator, 'MangaTranslator', Translator):
+        stats = asyncio.run(local.translate_files(args.input, None,
+            ConfigService(str(Path(__file__).resolve().parents[1])), args=args))
+    assert stats['error'] is None
+    assert (stats['success'], stats['failed'], stats['warnings']) == (1, 0, 1)
+    assert Path(stats['warning_pages'][0]).name == 'page.png'
+    assert '翻译需检查（含原文回退）: 1 张' in capsys.readouterr().out
+
+
 class BookLaneTests(unittest.TestCase):
+    def test_lane_emits_warning_pages_without_turning_saved_outputs_into_failures(self):
+        translator = mock.Mock()
+
+        async def translate(*args, **kwargs):
+            return dict(translator=translator, success=1, failed=0, skipped=0, total=1,
+                        warnings=1, warning_pages=['A/page.png'])
+
+        args = types.SimpleNamespace(input=['A'])
+        with mock.patch.object(local, 'translate_files', translate), mock.patch('builtins.print') as printed:
+            result = asyncio.run(local.run_book_lane(args, None))
+        events = [json.loads(c.args[0][len(local.LANE_EVENT_PREFIX):]) for c in printed.call_args_list
+                  if c.args and str(c.args[0]).startswith(local.LANE_EVENT_PREFIX)]
+        self.assertEqual(result, 0)
+        self.assertEqual(events[0]['warnings'], 1)
+        self.assertEqual(events[0]['warning_pages'], ['A/page.png'])
+        self.assertEqual(events[0]['failed'], 0)
+
     def test_lane_accepts_next_book_from_stdin_and_reuses_translator(self):
         translator = mock.Mock()
         seen = []

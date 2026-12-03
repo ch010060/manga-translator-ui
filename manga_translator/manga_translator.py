@@ -4556,6 +4556,11 @@ class MangaTranslator:
                         batch_index=0,  # 批量处理时第一张图的批次索引为0
                         batch_original_texts=batch_original_texts
                     )
+                    if getattr(merged_ctx, 'translation_warning', None):
+                        for page_ctx, _ in batch:
+                            if page_ctx.text_regions:
+                                page_ctx.translation_warning = '本页所在翻译批次需检查：' + merged_ctx.translation_warning
+                                logger.warning(f'{page_ctx.image_name}: {page_ctx.translation_warning}')
                 else:
                     translated_texts = all_texts  # 无法翻译时保持原文
                     

@@ -5,9 +5,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+import httpx
+import openai
 from openai.types.chat import ChatCompletion
 
 from manga_translator.translators.sakura import SakuraTranslator, _QualityRequestBudget
+from manga_translator.utils import Context
 
 
 def _make_translator() -> SakuraTranslator:
@@ -202,3 +205,33 @@ def test_split_budget_preserves_completed_results_and_remaining_indices():
     assert output == ['「译甲」', '「译乙」', '「丙」', '「丁」']
     assert translator._handle_translation_request.await_count == 1
     assert budget.remaining == 0
+
+
+def test_api_fallback_is_visible_on_page_without_discarding_source(caplog):
+    translator = _make_translator()
+    translator._request_translation = AsyncMock(side_effect=openai.APIConnectionError(
+        request=httpx.Request('POST', 'http://test/v1')))
+    ctx = Context()
+    ctx.image_name = 'page.png'
+    output = asyncio.run(translator.translate('JPN', 'CHS', ['テスト'], ctx=ctx))
+    assert output == ['テスト']
+    assert 'API 请求失败' in ctx.translation_warning
+    assert 'page.png' in caplog.text
+    assert translator._request_translation.await_count == 3
+    assert not ctx.translation_error
+
+
+def test_quality_fallback_is_visible_but_identical_success_is_not_flagged():
+    translator = _make_translator()
+    translator._handle_translation_request = AsyncMock(return_value='啊' * 25)
+    ctx = Context()
+    ctx.image_name = 'quality.png'
+    queries = [f'原文{i}' for i in range(16)]
+    assert asyncio.run(translator._translate('JPN', 'CHS', queries, ctx)) == queries
+    assert '单行质量检查失败' in ctx.translation_warning
+    assert '质量请求预算耗尽' in ctx.translation_warning
+
+    translator._handle_translation_request = AsyncMock(return_value='「テスト」')
+    success = Context()
+    assert asyncio.run(translator._translate('JPN', 'CHS', ['テスト'], success)) == ['テスト']
+    assert not success.translation_warning
