@@ -121,6 +121,16 @@ LaneTests.launches = launches
 
 
 class Cases(LaneTests):
+    def test_pending_order_uses_remaining_pages_and_keeps_stable_ties(self):
+        from types import SimpleNamespace
+        jobs = [dict(book='a', total=20, done=18, status='待處理'),
+                dict(book='b', total=8, done=0, status='待處理'),
+                dict(book='c', total=8, done=0, status='待處理'),
+                dict(book='d', total=100, done=0, status='未選取')]
+        pending = panel.Panel.pending_jobs(SimpleNamespace(jobs=jobs))
+        self.assertEqual([j['book'] for j in pending], ['b', 'c', 'a'])
+        self.assertEqual([j['book'] for j in jobs], ['a', 'b', 'c', 'd'])
+
     def test_source_fallback_visible_after_lane_finishes(self):
         jobs = self.start(['a', 'b'], lane_books=2, mode='fallback')
         self.settled()
