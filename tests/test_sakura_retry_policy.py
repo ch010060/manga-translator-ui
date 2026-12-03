@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -134,3 +135,23 @@ def test_request_disables_openai_sdk_internal_retries():
 
     assert out == "「测试」"
     assert init_kwargs.get("max_retries") == 0
+
+
+def test_repeat_threshold_exact_and_fast_on_long_repetitive_input():
+    translator = _make_translator()
+    # Multi-segment & overlapping patterns
+    assert translator._compute_repeat_threshold(["「" + "あ" * 20 + "ゴ" * 100 + "」"]) == 105
+    assert translator._compute_repeat_threshold(["「" + "ザワ" * 30 + "」"]) == 35
+    assert translator._compute_repeat_threshold(["「" + "aab" * 20 + "a" + "aba" * 30 + "」"]) == 55
+    # Long repetitive OCR text must not trigger O(L^3) blowup
+    long_sfx = "「" + "ゴ" * 1000 + "」"
+    t0 = time.perf_counter()
+    threshold = translator._compute_repeat_threshold([long_sfx])
+    elapsed = time.perf_counter() - t0
+    assert threshold == 1005
+    assert elapsed < 0.2
+    # Long non-repetitive text stays fast and returns default threshold
+    non_rep = "「" + "".join(chr(0x4E00 + i) for i in range(1000)) + "」"
+    t1 = time.perf_counter()
+    assert translator._compute_repeat_threshold([non_rep]) == 20
+    assert time.perf_counter() - t1 < 0.2

@@ -379,11 +379,38 @@ class SakuraTranslator(CommonTranslator):
         self.logger.debug(f'预处理后的查询文本：{queries}')
         return queries
 
+    @classmethod
+    def _max_input_repeat_count(cls, text: str) -> int:
+        """
+        线性扫描原文中可能影响退化阈值的最大连续重复次数，避免禁用提前退出导致的 O(L^3) 阻塞。
+        """
+        n = len(text)
+        min_needed = max(2, cls._REPEAT_DETECT_THRESHOLD - 4)  # <=15 不会抬高 max(20, input_max + 5)
+        if n < min_needed:
+            return 0
+        best = 0
+        p = 1
+        while p <= n // max(min_needed, best + 1):
+            for offset in range(p):
+                prev = None
+                run = 0
+                for pos in range(offset, n - p + 1, p):
+                    chunk = text[pos:pos + p]
+                    if chunk == prev:
+                        run += 1
+                    else:
+                        prev = chunk
+                        run = 1
+                    if run > best:
+                        best = run
+            p += 1
+        return best
+
     def _compute_repeat_threshold(self, queries: List[str]) -> int:
         """
         根据原文单行重复与连续相同行数计算退化判定阈值，避免如实翻译长重复拟声词被误判。
         """
-        line_max = max((self._get_repeat_count(q, len(q) + 1) for q in queries), default=0)
+        line_max = max((self._max_input_repeat_count(q) for q in queries), default=0)
         max_consec_lines = 0
         run = 0
         prev_q = None
@@ -492,7 +519,7 @@ class SakuraTranslator(CommonTranslator):
         translations = []
         for query in queries:
             response = self._normalize_response_text(await self._handle_translation_request(query)).strip()
-            threshold = max(self._REPEAT_DETECT_THRESHOLD, self._get_repeat_count(query, len(query) + 1) + 5)
+            threshold = max(self._REPEAT_DETECT_THRESHOLD, self._max_input_repeat_count(query) + 5)
             if self._detect_repeats(response, threshold):
                 self.logger.warning(f"单行翻译结果存在重复内容: {response}，返回原文。")
                 translations.append(query)
