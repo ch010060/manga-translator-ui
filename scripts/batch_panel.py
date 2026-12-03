@@ -1266,12 +1266,17 @@ class Panel(QMainWindow):
         self.transition(Lifecycle.RUNNING)
         self.schedule()
 
+    def pending_jobs(self):
+        # Keep table order stable; dispatch books with the most remaining pages first.
+        return sorted((job for job in self.jobs if job['status'] == '待處理'),
+                      key=lambda job: max(0, job['total'] - job['done']), reverse=True)
+
     def schedule(self):
         if self.lifecycle != Lifecycle.RUNNING:
             return
         active = len({id(j['process']) for j in self.jobs if j['process'] is not None})
         lane_books = self.advanced.get('lane_books', 0)
-        for job in self.jobs:
+        for job in self.pending_jobs():
             if active >= self.concurrent.value():
                 break
             if job['status'] != '待處理':
@@ -1280,7 +1285,7 @@ class Panel(QMainWindow):
             group = [job]
             dynamic_lane = bool(lane_books and self.concurrent.value() > 1)
             if lane_books and not dynamic_lane:
-                pending = [j for j in self.jobs if j['status'] == '待處理']
+                pending = self.pending_jobs()
                 slots = self.concurrent.value() - active
                 group_size = min(lane_books, (len(pending) + slots - 1) // slots)
                 group += [j for j in pending if j is not job][:group_size - 1]
@@ -1412,7 +1417,7 @@ class Panel(QMainWindow):
     def advance_lane(self, leader):
         """Claim the next pending book only after this worker finishes its current book."""
         lane = leader['lane']
-        pending = next((j for j in self.jobs if j['status'] == '待處理'), None)
+        pending = next(iter(self.pending_jobs()), None)
         if (self.lifecycle != Lifecycle.RUNNING or self.batch_stopped or pending is None
                 or len(lane) >= self.advanced['lane_books']):
             leader['process'].closeWriteChannel()
