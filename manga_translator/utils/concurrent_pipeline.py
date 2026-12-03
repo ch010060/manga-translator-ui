@@ -171,7 +171,8 @@ class ConcurrentPipeline:
                     )
                 self._check_cancelled_or_raise("检测+OCR", f"等待翻译队列释放: {os.path.basename(image_name)}")
 
-        raise RuntimeError("并发流水线已停止，无法继续提交翻译任务")
+        self._check_cancelled_or_raise("检测+OCR", "停止提交翻译任务")
+        raise PipelineAbortError("并发流水线已停止，无法继续提交翻译任务")
 
     async def _wait_for_pipeline_capacity(self):
         # Bound loaded pages across every stage, including slow inpainting/rendering.
