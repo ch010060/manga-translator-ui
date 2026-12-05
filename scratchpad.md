@@ -14,9 +14,9 @@
 
 | ID | 功能組／上游 commit | 已確認證據與價值 | 適用條件／移植邊界 | 狀態／下一步 |
 |---|---|---|---|---|
-| P01 | 保存失敗狀態 `92ceff0b` | HEAD 寫檔回傳 False，但 no-overwrite 分支仍可標記 success=True；控制案例已重現 | 只取保存判定：成功、已存在略過、真失敗須分開；GUI 另有檢查，不能推論所有任務均誤報 | 已通過真實I/O與管線測試；待PR |
-| P02 | 並行修復遮罩更新 `2ddf42c2`＋`032600ee` | 翻譯刪除部分文字框後仍沿用舊 mask／inpaint；控制案例 redo_queue=0、render_queue=1。後續 commit 防止重做修復掛住 | 兩筆成組，只取核心；可能增加必要重做成本，收益為避免多擦除 | 已通過時序測試及CUDA修復短測；待PR |
-| P03 | 透明輸入正規化 `de011519` | LA 透明黑像素在 HEAD 成黑底且丟 alpha；上游保留 alpha 並以白底正規化。RGBA／RGB 對照正常 | 只取 image_modes helper 與核心載入／保存呼叫，避免整包 UI 改動 | 已通過真實PNG／JPEG讀寫及透明度驗證；待PR |
+| P01 | 保存失敗狀態 `92ceff0b` | HEAD 寫檔回傳 False，但 no-overwrite 分支仍可標記 success=True；控制案例已重現 | 只取保存判定：成功、已存在略過、真失敗須分開；GUI 另有檢查，不能推論所有任務均誤報 | 已通過真實I/O與管線測試；[PR #5](https://github.com/ch010060/manga-translator-ui/pull/5)審查中 |
+| P02 | 並行修復遮罩更新 `2ddf42c2`＋`032600ee` | 翻譯刪除部分文字框後仍沿用舊 mask／inpaint；控制案例 redo_queue=0、render_queue=1。後續 commit 防止重做修復掛住 | 兩筆成組，只取核心；可能增加必要重做成本，收益為避免多擦除 | 已通過時序測試及CUDA修復短測；[PR #5](https://github.com/ch010060/manga-translator-ui/pull/5)審查中 |
+| P03 | 透明輸入正規化 `de011519` | LA 透明黑像素在 HEAD 成黑底且丟 alpha；上游保留 alpha 並以白底正規化。RGBA／RGB 對照正常 | 只取 image_modes helper 與核心載入／保存呼叫，避免整包 UI 改動 | 已通過真實PNG／JPEG讀寫及透明度驗證；[PR #5](https://github.com/ch010060/manga-translator-ui/pull/5)審查中 |
 | P04 | 非 48px OCR 輔助模型 `452c5c0c`＋`5637afbd`＋`acdf38f1` | **2026-12-04實測更正：先前標準TransformerEncoderLayer控制案例不成立**；真實OCR會覆寫encoder.forward，CUDA舊方法能正常執行，沒有重現崩潰 | tensor beam在單crop較快且文字相同，但單次非配對暖機不能作速度結論；完整mOCR／Paddle路徑未測 | 已撤回本次P04試改；取消優先修崩潰建議，後續僅作條件式效能候選 |
 
 ### 值得短測
@@ -31,7 +31,7 @@
 | T06 | 逐塊修復相關組 | 精修mask、隔離連通塊、緊密區塊合併、只回寫mask；最終函式9個無模型測試通過 | cfd2cbfd→d0da655e→b27787ec→a0186667＋fb1bc2ed。不可漏 fb1：CUDA恢復自然尺寸，bucket限ROCm。現有wholepage不直接適用；先前ROI慢約18%仍是反證 | 實測較慢，不整合 |
 | T07 | 長圖接縫相關組 | 非正方形回拼、羽化及跨縫文字上下文，避免文字／mask漏失；配套generic後2個控制測試通過 | 核心5803e3ac＋d1c51ce6＋127fc6cc；另核對7bb5ced4、32e224fc、ab6f96a0邊界與記憶體修正。127單套HEAD會broadcast失敗。一般限高3000頁面不觸發；保留本地bilateral最佳化 | 跨縫點陣實測有效，漫畫長圖待驗 |
 | T08 | 略過頁面後恢復上下文 | context-capable client可恢復前頁；Sakura請求不變 | 0af23432＋f750befb＋0a6aaeb5，最終92ceff0b保留並行並拆翻譯批次。HTTP／磁碟驗證通過；JSON型別防護仍缺，1→3請求 | 不整合Sakura baseline；品質／成本未驗 |
-| T09 | AVIF底圖保存 `5c2ec8d9`＋helper return | 本機OpenCV4.13沒有AVIF writer，Pillow已註冊；HEAD並行保存忽略imwrite回傳 | 同取d886e350的_save_inpainted_image return一行，否則成功被判None。28623faa僅取AVIF／TIFF查找一致化子集，不需40檔重構 | 真實四格式讀寫及PNG／AVIF管線通過；待PR |
+| T09 | AVIF底圖保存 `5c2ec8d9`＋helper return | 本機OpenCV4.13沒有AVIF writer，Pillow已註冊；HEAD並行保存忽略imwrite回傳 | 同取d886e350的_save_inpainted_image return一行，否則成功被判None。28623faa僅取AVIF／TIFF查找一致化子集，不需40檔重構 | 真實四格式讀寫及PNG／AVIF管線通過；[PR #5](https://github.com/ch010060/manga-translator-ui/pull/5)審查中 |
 | T10 | Koharu整合偵測器完整組 | 真實GPU偵測＋OCR＋排序明顯較快，但漏掉原本可識別的車站招牌 | ec7025e7→4b94abcc→2ba1a3a7→55690c7b→bd5fcb68→ab70401f→9a9fb800→5e4b8e98→097d70f1→db60ed64→4b340007→22f81ae0；含完整子行OCR與native分鏡／氣泡配套驗證 | 已實測，保留實驗候選，不整合production |
 
 ### 持續更新規則
@@ -224,3 +224,5 @@ Profile 熱點：gc.collect ×6/page 0.43s；get_image_md5 PNG 編碼 ×3/page 0
 
 ### 2026-11-17 最終 commit 收斂
 最終採用 Bcpu，C1 已撤回原 GC 策略；12頁非 LLM 配對減時18.5%。含 C1 的30.7%及正式單輪8.8%不作最終收益承諾。commit 前99 tests及62 subtests通過（5.75秒）。crop=0、d=17、測試 FP32維持；不再長跑。分項 commits推送 feat/windows-pipeline-performance 並開至 main 的 PR。本機啟動器、圖片、logs、worktree與.omx資料不納入。
+
+交付紀錄（2026-12-05）：程式與回歸測試commit 7d2a3b2068a9b273eb93fa89771d17c800183a67 已推送 ix/upstream-validated-core，已建立 [PR #5](https://github.com/ch010060/manga-translator-ui/pull/5)。僅含P01／P02／P03／T09及其驗證；未merge。Koharu、Paddle等隔離權重／新依賴／.omx原始實驗資料及使用者工具設定均未提交。Koharu完整報告為 .omx/validation/upstream-20261205/koharu/findings.md，受控loopback不代表真實LLM品質，兩語版本不代表兩個獨立漫畫畫面。
