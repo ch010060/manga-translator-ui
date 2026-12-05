@@ -207,7 +207,9 @@ def test_split_budget_preserves_completed_results_and_remaining_indices():
     assert budget.remaining == 0
 
 
-def test_api_fallback_is_visible_on_page_without_discarding_source(caplog):
+def test_api_fallback_is_visible_on_page_without_discarding_source(caplog, monkeypatch):
+    # Earlier init_logging calls can install application-only filters on pytest's handler.
+    monkeypatch.setattr(caplog.handler, 'filters', [])
     translator = _make_translator()
     translator._request_translation = AsyncMock(side_effect=openai.APIConnectionError(
         request=httpx.Request('POST', 'http://test/v1')))

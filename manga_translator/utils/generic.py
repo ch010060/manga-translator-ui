@@ -31,6 +31,8 @@ import requests
 from shapely import affinity
 from shapely.geometry import MultiPoint, Polygon
 
+from .image_modes import normalize_rgb_image, pil_image_has_alpha
+
 try:
     functools.cached_property
 except AttributeError: # Supports Python versions below 3.8
@@ -418,22 +420,16 @@ def load_image(img: Image.Image) -> Tuple[np.ndarray, Optional[Image.Image]]:
         Tuple[np.ndarray, Optional[Image.Image]]: RGB 数组和 alpha 通道
     """
     img = normalize_pil_image(img, eager=False)
-    if img.mode == 'RGBA':
+    if pil_image_has_alpha(img):
         # from https://stackoverflow.com/questions/9166400/convert-rgba-png-to-rgb-with-pil
-        img.load()  # needed for split()
-        background = Image.new('RGB', img.size, (255, 255, 255))
-        alpha_ch = img.split()[3]
-        background.paste(img, mask=alpha_ch)  # 3 is the alpha channel
-        return np.array(background), alpha_ch
-    elif img.mode == 'P':
-        img = img.convert('RGBA')
+        img = img if img.mode == 'RGBA' else img.convert('RGBA')
         img.load()  # needed for split()
         background = Image.new('RGB', img.size, (255, 255, 255))
         alpha_ch = img.split()[3]
         background.paste(img, mask=alpha_ch)  # 3 is the alpha channel
         return np.array(background), alpha_ch
     else:
-        return np.array(img.convert('RGB')), None
+        return np.array(normalize_rgb_image(img)), None
 
 def dump_image(img_pil: Image.Image, img: np.ndarray, alpha_ch: Image.Image = None):
     img_pil = normalize_pil_image(img_pil, eager=False)
@@ -516,11 +512,11 @@ def save_pil_image(
 
     try:
         if target_format in {'JPEG', 'BMP'}:
-            if image_to_save.mode != 'RGB':
-                converted_image = image_to_save.convert('RGB')
+            if image_to_save.mode != 'RGB' or pil_image_has_alpha(image_to_save):
+                converted_image = normalize_rgb_image(image_to_save)
                 image_to_save = converted_image
         elif image_to_save.mode == 'CMYK':
-            converted_image = image_to_save.convert('RGB')
+            converted_image = normalize_rgb_image(image_to_save)
             image_to_save = converted_image
 
         for key, value in build_preserved_pil_save_kwargs(source_image).items():

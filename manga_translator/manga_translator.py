@@ -616,7 +616,7 @@ class MangaTranslator:
         overwrite: bool = True,
         mode_label: str = "BATCH",
         source_image: Optional[Image.Image] = None,
-    ) -> bool:
+    ) -> Optional[bool]:
         """
         保存翻译后的图片到指定路径
         
@@ -628,11 +628,11 @@ class MangaTranslator:
             mode_label: 模式标签（用于日志）
             
         Returns:
-            bool: 是否成功保存
+            True: 已保存；None: 已存在而略過；False: 保存失敗。
         """
         if not overwrite and os.path.exists(output_path):
             logger.info(f"  -> ⚠️ [{mode_label}] Skipping existing file: {os.path.basename(output_path)}")
-            return False
+            return None
         
         try:
             save_pil_image(
@@ -678,10 +678,13 @@ class MangaTranslator:
                 source_image=ctx.input,
             )
             
-            # 标记成功
-            if success or not overwrite:  # 跳过已存在的文件也算成功
+            if success is None:
                 ctx.success = True
-            elif overwrite:
+                ctx.skipped = True
+                ctx.skip_reason = 'existing_output_race'
+            elif success:
+                ctx.success = True
+            else:
                 self._mark_context_failure(
                     ctx,
                     RuntimeError(f"保存输出文件失败: {os.path.basename(final_output_path)}"),
@@ -689,7 +692,7 @@ class MangaTranslator:
                 )
             
             # 导出可编辑PSD（如果启用）
-            if config and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
+            if success and config and hasattr(config, 'cli') and hasattr(config.cli, 'export_editable_psd') and config.cli.export_editable_psd:
                 try:
                     from .utils.photoshop_export import (
                         get_psd_output_path,
@@ -708,7 +711,7 @@ class MangaTranslator:
             # ✅ 保存后立即清理result以释放内存
             ctx.result = None
             
-            return success
+            return bool(ctx.success)
         except Exception as e:
             logger.error(f"Error in _save_and_cleanup_context: {e}")
             self._mark_context_failure(ctx, e, stage='saving')
@@ -1095,7 +1098,7 @@ class MangaTranslator:
     def _save_inpainted_image(self, image_path: str, inpainted_img: np.ndarray):
         """保存修复后的图片到 inpainted 目录。"""
         inpainted_path = get_inpainted_path(image_path, create_dir=True)
-        self._save_image_to_path(inpainted_path, inpainted_img, "Inpainted image", source_image_path=image_path)
+        return self._save_image_to_path(inpainted_path, inpainted_img, "Inpainted image", source_image_path=image_path)
 
     def _save_work_image(self, image_path: str, image_data, label: str = "Work image") -> Optional[str]:
         """保存编辑器专用的上色/超分底图到 editor_base 目录。"""
@@ -5861,8 +5864,9 @@ class MangaTranslator:
                         # 使用循环变量中的config，而不是从ctx中获取
                         self._save_text_to_file(ctx.image_name, ctx, config)
 
-                    # ✅ 标记成功
-                    ctx.success = True
+                    # 保存失败的状态不能被渲染完成覆盖。
+                    if not save_info:
+                        ctx.success = True
 
                     # ✅ 清理中间处理图像（保留text_regions等元数据）
                     self._cleanup_context_memory(ctx, keep_result=True)
