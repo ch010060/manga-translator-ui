@@ -701,5 +701,17 @@ A: 运行 `./macOS_4_更新维护.sh`，选择"完整更新"即可。
 
 ---
 
-返回 [主页](../README.md)
+## 可选：OpenCV CUDA 图片预处理
 
+默认检测器会在模型使用 CUDA、OpenCV 提供 `cuda.bilateralFilter` 且输入为 RGB uint8 时，自动使用 GPU 执行整页双边滤波。普通 PyPI OpenCV 包没有此 CUDA 算子，会继续使用 CPU；运行时 CUDA 错误也会回退 CPU，并在当前检测器实例中停用此加速。蒙版小区块处理、缩放和灰阶转换保持原路径。
+
+已有自行编译的 CUDA OpenCV 时，可在启动程序的同一个 PowerShell 中设置 `PYTHONPATH` 指向其 Python 安装目录，再按原方式启动。Windows 还需要匹配的 CUDA DLL，OpenCV 的 `cv2/config.py` 必须能找到对应的 OpenCV 和 CUDA 二进制目录。不要直接覆盖现有环境的 `cv2`。
+
+```powershell
+$env:PYTHONPATH = 'D:\opencv-cuda\python'
+python -c "import cv2; print(cv2.__file__); print(cv2.cuda.getCudaEnabledDeviceCount()); print(hasattr(cv2.cuda, 'bilateralFilter'))"
+```
+
+确认加载的是自编版、设备数量大于 0 且算子存在。移除该会话的 `PYTHONPATH` 设置即可恢复原 OpenCV（若原本有此变量，请恢复原值）。自编版应与 Python ABI、NumPy 和显卡架构相容；CUDA 13.5 与 OpenCV 4.13 的组合还需要上游 [CCCL 命名空间兼容修正](https://github.com/opencv/opencv_contrib/commit/f2854f4f5e7b67d4e073ea002ae0174d437e2962)。
+
+返回 [主页](../README.md)
