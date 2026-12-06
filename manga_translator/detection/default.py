@@ -40,6 +40,28 @@ class DefaultDetector(OfflineDetector):
         if os.path.exists('detect-20241225.ckpt'):
             shutil.move('detect-20241225.ckpt', self._get_file_path('detect-20241225.ckpt'))
         super().__init__(*args, **kwargs)
+        self._opencv_cuda_bilateral = None
+
+    def _bilateral_filter(self, image: np.ndarray):
+        if (not str(self.device).startswith('cuda') or image.dtype != np.uint8
+                or image.ndim != 3 or image.shape[2] != 3):
+            return cv2.bilateralFilter(image, 17, 80, 80)
+        if self._opencv_cuda_bilateral is not False:
+            try:
+                if self._opencv_cuda_bilateral is None:
+                    self._opencv_cuda_bilateral = (
+                        hasattr(cv2.cuda, 'bilateralFilter')
+                        and cv2.cuda.getCudaEnabledDeviceCount() > 0)
+                if self._opencv_cuda_bilateral:
+                    device = torch.device(self.device).index
+                    cv2.cuda.setDevice(torch.cuda.current_device() if device is None else device)
+                    gpu_image = cv2.cuda_GpuMat()
+                    gpu_image.upload(image)
+                    return cv2.cuda.bilateralFilter(gpu_image, 17, 80, 80).download()
+            except cv2.error as error:
+                self._opencv_cuda_bilateral = False
+                self.logger.warning(f'OpenCV CUDA bilateral filter failed; using CPU: {error}')
+        return cv2.bilateralFilter(image, 17, 80, 80)
 
     async def _load(self, device: str):
         self.model = TextDetectionDefault()
@@ -77,7 +99,7 @@ class DefaultDetector(OfflineDetector):
 
         if db is None:
             # rearrangement is not required, fallback to default forward
-            img_resized, target_ratio, _, pad_w, pad_h = imgproc.resize_aspect_ratio(cv2.bilateralFilter(image, 17, 80, 80), detect_size, cv2.INTER_LINEAR, mag_ratio = 1)
+            img_resized, target_ratio, _, pad_w, pad_h = imgproc.resize_aspect_ratio(self._bilateral_filter(image), detect_size, cv2.INTER_LINEAR, mag_ratio = 1)
             img_resized_h, img_resized_w = img_resized.shape[:2]
             ratio_h = ratio_w = 1 / target_ratio
             db, mask = det_batch_forward_default([img_resized], self.device)
