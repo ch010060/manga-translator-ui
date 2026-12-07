@@ -47,11 +47,11 @@ LANE_STOP = '__lane__'  # stop reason for a lane leader stopped on behalf of ano
 LANE_MEMORY_REQUEUES = 3  # per book, only when the book was running when the RAM limit stopped the lane
 LANE_MEMORY_STREAK = 5  # consecutive RAM-limit lane exits with no book completed -> stop scheduling
 LANE_TAIL_WARM_PAGES = 4  # avoid cold-starting a lane when a warm lane with spare slots is <= this many pages away
-# Batch Console defaults validated on Windows RTX 5090 with Sakura server resident (-np 4):
-# concurrency=3, batch_size=1, lane_books=12, lane_slots=0 (auto dynamic: <=3 pending books
-# run 1-book/process up to 3x1; >=4 pending books run 2x2 shared-model lanes filling 4 Sakura
-# slots while saving 2-4 GiB VRAM), internal pipelines enabled. GUI-only: headless CLI keeps
-# its own parse_args() defaults.
+# Batch Console defaults validated on Windows RTX 5090 with Sakura server resident (-np 6):
+# concurrency=3, batch_size=1, lane_books=12, lane_slots=0 (auto 3-tier dynamic strategy:
+# <=3 pending books -> 3x1 isolated; 4-5 pending books -> 2x2 shared-model; >=6 pending books
+# -> 3x2 shared-model filling 6/6 Sakura slots), internal pipelines enabled. GUI-only: headless
+# CLI keeps its own parse_args() defaults.
 GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 12, 'lane_slots': 0,
                 'intra_book_concurrent': True, 'max_image_height': 3000}
 
@@ -1077,7 +1077,7 @@ class Panel(QMainWindow):
             ('batch_per_restart', '每隔幾批重啟（0 關閉）'),
             ('max_image_height', '最大圖片高度（像素，等比例縮小；0 保持原尺寸）'),
             ('lane_books', '持久 Lane：每程序處理本數（0 關閉＝每本一程序；啟用時不使用子程序模式）'),
-            ('lane_slots', '持久 Lane：每程序並行書數（0＝自動：≤3本獨立、≥4本 2×2 共享模型；1＝單書序列）'),
+            ('lane_slots', '持久 Lane：每程序並行書數（0＝自動：≤3本 3×1、4–5本 2×2、≥6本 3×2；1＝單書序列）'),
         ):
             widget = QSpinBox()
             widget.setObjectName(key)
@@ -1284,8 +1284,10 @@ class Panel(QMainWindow):
     def resolve_lane_plan(self, initial_pending: int) -> tuple[int, int]:
         """Choose (process_limit, lane_slots) once per batch run.
 
-        lane_slots == 0 (auto): use 2x2 shared-model lanes when >= 4 books are pending
-        and concurrency >= 2; otherwise run isolated single-slot processes up to concurrency.
+        lane_slots == 0 (auto 3-tier):
+        - <= 3 pending books: isolated single-slot processes up to concurrency (3x1)
+        - 4-5 pending books: 2x2 shared-model lanes (4 slots, 2 model copies)
+        - >= 6 pending books: 3x2 shared-model lanes when concurrency >= 3 (6 slots, 3 model copies)
         """
         concurrency = self.concurrent.value()
         lane_books = self.advanced.get('lane_books', 0)
@@ -1294,6 +1296,8 @@ class Panel(QMainWindow):
             return concurrency, 1
         if configured_slots > 0:
             return concurrency, configured_slots
+        if concurrency >= 3 and initial_pending >= 6:
+            return min(concurrency, 3), 2
         if concurrency >= 2 and initial_pending >= 4:
             return min(concurrency, 2), 2
         return concurrency, 1

@@ -352,11 +352,17 @@ class MultiSlotGuiSchedulingTests(unittest.TestCase):
         self.assertEqual(len(self.launches()), 3)
         self.assertTrue(all(l['slots'] == 1 for l in self.launches()))
 
-    def test_auto_strategy_uses_two_by_two_shared_lanes_for_four_seven_and_thirteen_books(self):
-        for count in (4, 7, 13):
+    def test_auto_strategy_uses_two_by_two_for_four_and_five_and_three_by_two_for_six_plus(self):
+        cases = (
+            (4, 2, 2, 4),
+            (5, 2, 2, 4),
+            (6, 3, 2, 6),
+            (7, 3, 2, 6),
+            (13, 3, 2, 6),
+        )
+        for count, exp_procs, exp_slots, exp_running in cases:
             with self.subTest(books=count):
                 names = [f'b_{count}_{i:02d}' for i in range(count)]
-                # clear previous subtest books/launches
                 for p in list(self.root.iterdir()):
                     if p.is_dir():
                         import shutil
@@ -365,14 +371,14 @@ class MultiSlotGuiSchedulingTests(unittest.TestCase):
                         p.unlink()
                 jobs = self.start_slots(names, concurrency=3, lane_books=12, lane_slots=0)
                 leaders = [j for j in jobs.values() if j['process'] is not None and j['lane'][0] is j]
-                self.assertEqual(len(leaders), 2)
-                self.assertEqual([len(l['lane']) for l in leaders], [2, 2])
-                self.assertEqual((self.window.run_process_limit, self.window.run_lane_slots), (2, 2))
-                self.assertEqual(self.window.batch_metrics()['running'], 4)
+                self.assertEqual(len(leaders), exp_procs)
+                self.assertEqual([len(l['lane']) for l in leaders], [exp_slots] * exp_procs)
+                self.assertEqual((self.window.run_process_limit, self.window.run_lane_slots), (exp_procs, exp_slots))
+                self.assertEqual(self.window.batch_metrics()['running'], exp_running)
                 self.settled()
                 self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys(names, '已完成'))
-                self.assertEqual(len(self.launches()), 2)
-                self.assertTrue(all(l['slots'] == 2 for l in self.launches()))
+                self.assertEqual(len(self.launches()), exp_procs)
+                self.assertTrue(all(l['slots'] == exp_slots for l in self.launches()))
                 self.assertEqual(sorted(b for l in self.launches() for b in l['books']), sorted(names))
 
     def test_auto_strategy_ignores_already_completed_books_when_choosing_plan(self):
