@@ -597,7 +597,7 @@ class LamaLargeInpainter(LamaMPEInpainter):
         mask_binary = np.asarray(mask)
         if mask_binary.ndim == 3:
             mask_binary = mask_binary[:, :, 0]
-        mask_binary = np.where(mask_binary > 0, 1, 0).astype(np.uint8)
+        mask_binary = (mask_binary > 0).astype(np.uint8)
         mask_original = mask_binary[:, :, None]
 
         height, width = image.shape[:2]
@@ -607,7 +607,7 @@ class LamaLargeInpainter(LamaMPEInpainter):
         else:
             image_resized = image
             mask_resized = mask_original
-        mask_resized = np.where(mask_resized > 0, 1, 0).astype(np.uint8)
+        mask_resized = (mask_resized > 0).astype(np.uint8)
         if mask_resized.ndim == 2:
             mask_resized = mask_resized[:, :, None]
 
@@ -640,11 +640,16 @@ class LamaLargeInpainter(LamaMPEInpainter):
             height, width = prep['original_shape']
             img_inpainted = cv2.resize(img_inpainted, (width, height), interpolation=cv2.INTER_CUBIC)
             mask_blend = cv2.resize(mask_blend, (width, height), interpolation=cv2.INTER_NEAREST)
-            if mask_blend.ndim == 2:
-                mask_blend = mask_blend[:, :, None]
 
-        mask_blend = np.where(mask_blend > 0, 1, 0).astype(np.uint8)
-        return img_inpainted * mask_blend + prep['img_original'] * (1 - mask_blend)
+        mask_2d = mask_blend[:, :, 0] if mask_blend.ndim == 3 else mask_blend
+        img_original = prep['img_original']
+        if img_original.dtype == np.uint8 and img_inpainted.dtype == np.uint8 and mask_2d.dtype == np.uint8:
+            ans = np.array(img_original, copy=True)
+            cv2.copyTo(np.ascontiguousarray(img_inpainted), np.ascontiguousarray(mask_2d), ans)
+            return ans
+
+        mask_u8 = (mask_2d > 0).astype(np.uint8)[:, :, None]
+        return img_inpainted * mask_u8 + img_original * (1 - mask_u8)
 
     async def _infer_torch_large(
         self,
@@ -658,16 +663,22 @@ class LamaLargeInpainter(LamaMPEInpainter):
         image_pad = prep.pop('image_pad')
         mask_pad = prep.pop('mask_pad')
 
-        if isinstance(self.model, LamaFourier):
-            img_torch = torch.from_numpy(image_pad).permute(2, 0, 1).unsqueeze_(0).float() / 255.0
-        else:
-            img_torch = torch.from_numpy(image_pad).permute(2, 0, 1).unsqueeze_(0).float() / 127.5 - 1.0
-
-        mask_torch = torch.from_numpy(mask_pad[:, :, 0]).unsqueeze_(0).unsqueeze_(0).float()
+        on_accel = self.device.startswith('cuda') or self.device == 'mps'
+        img_t = torch.from_numpy(image_pad)
+        mask_t = torch.from_numpy(mask_pad[:, :, 0])
+        if on_accel:
+            # Upload uint8 first (1/4 PCIe bytes) and normalize on device.
+            img_t = img_t.to(self.device)
+            mask_t = mask_t.to(self.device)
         del image_pad, mask_pad
-        if self.device.startswith('cuda') or self.device == 'mps':
-            img_torch = img_torch.to(self.device)
-            mask_torch = mask_torch.to(self.device)
+
+        img_torch = img_t.permute(2, 0, 1).unsqueeze(0).float()
+        if isinstance(self.model, LamaFourier):
+            img_torch.div_(255.0)
+        else:
+            img_torch.div_(127.5).sub_(1.0)
+        mask_torch = mask_t.unsqueeze(0).unsqueeze(0).float()
+        del img_t, mask_t
 
         with torch.no_grad():
             img_torch *= (1 - mask_torch)
@@ -682,12 +693,12 @@ class LamaLargeInpainter(LamaMPEInpainter):
                 with torch.autocast(device_type="cuda", dtype=precision):
                     img_inpainted_torch = self.model(img_torch, mask_torch)
 
+        out_fp32 = img_inpainted_torch.to(torch.float32).squeeze(0).permute(1, 2, 0)
         if isinstance(self.model, LamaFourier):
-            img_inpainted_torch = img_inpainted_torch.to(torch.float32)
-            img_inpainted = (img_inpainted_torch.cpu().squeeze_(0).permute(1, 2, 0).numpy() * 255.0).astype(np.uint8)
+            out_u8 = (out_fp32 * 255.0).to(torch.uint8)
         else:
-            img_inpainted_torch = img_inpainted_torch.to(torch.float32)
-            img_inpainted = ((img_inpainted_torch.cpu().squeeze_(0).permute(1, 2, 0).numpy() + 1.0) * 127.5).astype(np.uint8)
+            out_u8 = ((out_fp32 + 1.0) * 127.5).to(torch.uint8)
+        img_inpainted = out_u8.cpu().numpy()
 
         return self._restore_large_output(img_inpainted, prep)
 
