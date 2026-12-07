@@ -47,9 +47,9 @@ LANE_MEMORY_REQUEUES = 3  # per book, only when the book was running when the RA
 LANE_MEMORY_STREAK = 5  # consecutive RAM-limit lane exits with no book completed -> stop scheduling
 LANE_TAIL_WARM_PAGES = 4  # avoid cold-starting a lane when a warm lane with spare slots is <= this many pages away
 # Batch Console defaults validated on Windows RTX 5090 with Sakura server resident:
-# 3 concurrent lanes, 1 page per batch, 4 books per lane, internal pipelines enabled. GUI-only: the headless
+# 3 concurrent lanes, 1 page per batch, 8 books per lane, internal pipelines enabled. GUI-only: the headless
 # CLI keeps its own parse_args() defaults.
-GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 4, 'intra_book_concurrent': True,
+GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 8, 'intra_book_concurrent': True,
                 'max_image_height': 3000}
 
 

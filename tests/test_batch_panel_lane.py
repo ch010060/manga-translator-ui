@@ -331,7 +331,7 @@ class Cases(LaneTests):
         for name in 'abcde':
             self.book(name)
         self.window.advanced['lane_books'] = self.window.defaults['lane_books']  # harness pins 0; use GUI default
-        self.assertEqual(self.window.advanced['lane_books'], 4)
+        self.assertEqual(self.window.advanced['lane_books'], 8)
         self.launch()
         self.settled()
         jobs = {j['book'].name: j for j in self.window.jobs}
