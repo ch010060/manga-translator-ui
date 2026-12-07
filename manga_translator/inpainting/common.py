@@ -26,12 +26,9 @@ class OfflineInpainter(CommonInpainter, ModelWrapper):
         return result
     
     def _cleanup_memory(self):
-        """统一的Inpainting内存清理方法，在每次推理后自动调用"""
-        import gc
-
+        """统一的Inpainting显存清理方法，在每次推理后立即归还 CUDA 缓存（Python 全量 GC 由页尾边界负责）。"""
         import torch
 
-        gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
             if hasattr(torch.cuda, "ipc_collect"):
