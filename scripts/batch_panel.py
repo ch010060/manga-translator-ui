@@ -38,7 +38,7 @@ BATCH_RANGES = {
     'stall_timeout': (0, 2147483647), 'attempts': (-1, 2147483647),
     'timeout': (0, 2147483647), 'memory_limit': (0, 2147483647),
     'memory_percent': (0, 100), 'batch_per_restart': (0, 2147483647), 'lane_books': (0, 64),
-    'lane_slots': (1, 8),
+    'lane_slots': (0, 8),
     'max_image_height': (0, 2147483647),
 }
 BATCH_FLAGS = ('intra_book_concurrent', 'use_subprocess', 'force')
@@ -47,10 +47,12 @@ LANE_STOP = '__lane__'  # stop reason for a lane leader stopped on behalf of ano
 LANE_MEMORY_REQUEUES = 3  # per book, only when the book was running when the RAM limit stopped the lane
 LANE_MEMORY_STREAK = 5  # consecutive RAM-limit lane exits with no book completed -> stop scheduling
 LANE_TAIL_WARM_PAGES = 4  # avoid cold-starting a lane when a warm lane with spare slots is <= this many pages away
-# Batch Console defaults validated on Windows RTX 5090 with Sakura server resident:
-# 3 concurrent lanes, 1 page per batch, 8 books per lane, internal pipelines enabled. GUI-only: the headless
-# CLI keeps its own parse_args() defaults.
-GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 8, 'lane_slots': 1,
+# Batch Console defaults validated on Windows RTX 5090 with Sakura server resident (-np 4):
+# concurrency=3, batch_size=1, lane_books=12, lane_slots=0 (auto dynamic: <=3 pending books
+# run 1-book/process up to 3x1; >=4 pending books run 2x2 shared-model lanes filling 4 Sakura
+# slots while saving 2-4 GiB VRAM), internal pipelines enabled. GUI-only: headless CLI keeps
+# its own parse_args() defaults.
+GUI_DEFAULTS = {'concurrency': 3, 'batch_size': 1, 'lane_books': 12, 'lane_slots': 0,
                 'intra_book_concurrent': True, 'max_image_height': 3000}
 
 
@@ -540,6 +542,8 @@ class Panel(QMainWindow):
         self.backend_reply = None
         self.run_generation = 0
         self.run_jobs = ()
+        self.run_process_limit = None
+        self.run_lane_slots = None
         self.scanned_root = None
         self.jobs = []
         self.running = False
@@ -1073,7 +1077,7 @@ class Panel(QMainWindow):
             ('batch_per_restart', '每隔幾批重啟（0 關閉）'),
             ('max_image_height', '最大圖片高度（像素，等比例縮小；0 保持原尺寸）'),
             ('lane_books', '持久 Lane：每程序處理本數（0 關閉＝每本一程序；啟用時不使用子程序模式）'),
-            ('lane_slots', '持久 Lane：每程序並行書數（共享一套 GPU 模型；1＝序列，2＝雙書並行）'),
+            ('lane_slots', '持久 Lane：每程序並行書數（0＝自動：≤3本獨立、≥4本 2×2 共享模型；1＝單書序列）'),
         ):
             widget = QSpinBox()
             widget.setObjectName(key)
@@ -1263,6 +1267,8 @@ class Panel(QMainWindow):
         for job, outputs in zip(self.jobs, output_sets):
             self.reset_job(job, outputs, id(job) in selected_ids)
         self.run_jobs = tuple(job for job in self.jobs if job['selected'])
+        initial_pending = sum(1 for job in self.run_jobs if job['status'] == '待處理')
+        self.run_process_limit, self.run_lane_slots = self.resolve_lane_plan(initial_pending)
         self.pending_start = False
         self.pending_selection = None
         self.pending_identity = None
@@ -1275,9 +1281,27 @@ class Panel(QMainWindow):
         return sorted((job for job in self.jobs if job['status'] == '待處理'),
                       key=lambda job: max(0, job['total'] - job['done']), reverse=True)
 
+    def resolve_lane_plan(self, initial_pending: int) -> tuple[int, int]:
+        """Choose (process_limit, lane_slots) once per batch run.
+
+        lane_slots == 0 (auto): use 2x2 shared-model lanes when >= 4 books are pending
+        and concurrency >= 2; otherwise run isolated single-slot processes up to concurrency.
+        """
+        concurrency = self.concurrent.value()
+        lane_books = self.advanced.get('lane_books', 0)
+        configured_slots = int(self.advanced.get('lane_slots', 0) or 0)
+        if not lane_books:
+            return concurrency, 1
+        if configured_slots > 0:
+            return concurrency, configured_slots
+        if concurrency >= 2 and initial_pending >= 4:
+            return min(concurrency, 2), 2
+        return concurrency, 1
+
     def warm_lane_tail_capacity(self, lane_books):
         """Return spare book slots on active dynamic lanes nearly done with their current book."""
-        if not lane_books or self.concurrent.value() <= 1:
+        process_limit = getattr(self, 'run_process_limit', None) or self.concurrent.value()
+        if not lane_books or process_limit <= 1:
             return 0
         seen = set()
         capacity = 0
@@ -1305,26 +1329,27 @@ class Panel(QMainWindow):
             return
         active = len({id(j['process']) for j in self.jobs if j['process'] is not None})
         lane_books = self.advanced.get('lane_books', 0)
-        lane_slots = max(1, int(self.advanced.get('lane_slots', 1) or 1)) if lane_books else 1
+        process_limit = self.run_process_limit or self.concurrent.value()
+        lane_slots = (self.run_lane_slots or max(1, int(self.advanced.get('lane_slots', 1) or 1))) if lane_books else 1
         pending_list = self.pending_jobs()
         for idx, job in enumerate(pending_list):
-            if active >= self.concurrent.value():
+            if active >= process_limit:
                 break
             if job['status'] != '待處理':
                 continue
             remaining_pending = sum(1 for j in pending_list[idx:] if j['status'] == '待處理')
-            if (active > 0 and getattr(self, 'lanes_launched', 0) >= self.concurrent.value()
+            if (active > 0 and getattr(self, 'lanes_launched', 0) >= process_limit
                     and remaining_pending <= self.warm_lane_tail_capacity(lane_books)):
                 break
             # Persistent lane: one process translates several books (models load once).
             group = [job]
-            dynamic_lane = bool(lane_books and (self.concurrent.value() > 1 or lane_slots > 1))
+            dynamic_lane = bool(lane_books and (process_limit > 1 or lane_slots > 1))
             if lane_books and dynamic_lane and lane_slots > 1:
                 initial_count = min(lane_slots, lane_books)
                 group += [j for j in pending_list[idx + 1:] if j['status'] == '待處理'][:initial_count - 1]
             elif lane_books and not dynamic_lane:
                 pending = self.pending_jobs()
-                slots = self.concurrent.value() - active
+                slots = process_limit - active
                 group_size = min(lane_books, (len(pending) + slots - 1) // slots)
                 group += [j for j in pending if j is not job][:group_size - 1]
             logs = batch.PROJECT_ROOT / 'result' / 'batch_logs'

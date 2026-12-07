@@ -145,6 +145,7 @@ class Cases(LaneTests):
         for name in books:
             self.book(name)
         self.window.advanced['lane_books'] = lane_books
+        self.window.advanced['lane_slots'] = 1  # single-slot lane worker fixture
         self.window.concurrent.setValue(concurrency)
         self.launch(mode, force)
         return {j['book'].name: j for j in self.window.jobs}
@@ -331,13 +332,13 @@ class Cases(LaneTests):
         for name in 'abcde':
             self.book(name)
         self.window.advanced['lane_books'] = self.window.defaults['lane_books']  # harness pins 0; use GUI default
-        self.assertEqual(self.window.advanced['lane_books'], 8)
+        self.assertEqual(self.window.advanced['lane_books'], 12)
         self.launch()
         self.settled()
         jobs = {j['book'].name: j for j in self.window.jobs}
         self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys('abcde', '已完成'))
         self.assertEqual(sorted(b for l in self.launches() for b in l['books']), list('abcde'))
-        self.assertEqual(len(self.launches()), 3)
+        self.assertEqual(len(self.launches()), 2)  # auto lane_slots=0 uses 2x2 for >=4 books
         self.assertTrue(all(l['lane'] and not l['subprocess'] for l in self.launches()))
 
     def test_lane_off_keeps_one_process_per_book(self):

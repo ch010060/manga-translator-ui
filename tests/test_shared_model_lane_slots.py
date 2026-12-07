@@ -340,6 +340,66 @@ class MultiSlotGuiSchedulingTests(unittest.TestCase):
         self.assertEqual(len(self.launches()), 2)
         self.assertEqual(sorted(b for l in self.launches() for b in l['books']), names)
 
+    def test_auto_strategy_uses_isolated_single_slot_for_three_books(self):
+        names = ['a', 'b', 'c']
+        jobs = self.start_slots(names, concurrency=3, lane_books=12, lane_slots=0)
+        leaders = [j for j in jobs.values() if j['process'] is not None and j['lane'][0] is j]
+        self.assertEqual(len(leaders), 3)
+        self.assertEqual([len(l['lane']) for l in leaders], [1, 1, 1])
+        self.assertEqual((self.window.run_process_limit, self.window.run_lane_slots), (3, 1))
+        self.settled()
+        self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys(names, '已完成'))
+        self.assertEqual(len(self.launches()), 3)
+        self.assertTrue(all(l['slots'] == 1 for l in self.launches()))
+
+    def test_auto_strategy_uses_two_by_two_shared_lanes_for_four_seven_and_thirteen_books(self):
+        for count in (4, 7, 13):
+            with self.subTest(books=count):
+                names = [f'b_{count}_{i:02d}' for i in range(count)]
+                # clear previous subtest books/launches
+                for p in list(self.root.iterdir()):
+                    if p.is_dir():
+                        import shutil
+                        shutil.rmtree(p)
+                    elif p.name.startswith('launch-'):
+                        p.unlink()
+                jobs = self.start_slots(names, concurrency=3, lane_books=12, lane_slots=0)
+                leaders = [j for j in jobs.values() if j['process'] is not None and j['lane'][0] is j]
+                self.assertEqual(len(leaders), 2)
+                self.assertEqual([len(l['lane']) for l in leaders], [2, 2])
+                self.assertEqual((self.window.run_process_limit, self.window.run_lane_slots), (2, 2))
+                self.assertEqual(self.window.batch_metrics()['running'], 4)
+                self.settled()
+                self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys(names, '已完成'))
+                self.assertEqual(len(self.launches()), 2)
+                self.assertTrue(all(l['slots'] == 2 for l in self.launches()))
+                self.assertEqual(sorted(b for l in self.launches() for b in l['books']), sorted(names))
+
+    def test_auto_strategy_ignores_already_completed_books_when_choosing_plan(self):
+        from PIL import Image
+        for name in ('done1', 'done2', 'todo1', 'todo2', 'todo3'):
+            b = self.book(name)
+            if name.startswith('done'):
+                res = b / 'result'
+                res.mkdir(exist_ok=True)
+                for src in b.glob('*.png'):
+                    Image.new('RGB', (8, 8), (9, 9, 9)).save(res / src.name)
+        self.window.advanced['lane_books'] = 12
+        self.window.advanced['lane_slots'] = 0
+        self.window.concurrent.setValue(3)
+        self.window.root.setText(str(self.root))
+        self.window.config.setText(str(self.config))
+        self.window.force.setChecked(False)
+        self.window.scan()
+        # Select all 5 (2 already done + 3 pending) -> only 3 pending => 3x1 isolated plan
+        from PyQt6.QtCore import Qt
+        for row in range(len(self.window.jobs)):
+            self.window.table.item(row, 0).setCheckState(Qt.CheckState.Checked)
+        self.window.begin_translation()
+        self.assertEqual((self.window.run_process_limit, self.window.run_lane_slots), (3, 1))
+        self.settled()
+        self.assertEqual(len(self.launches()), 3)
+
 
 for _name in ('setUpClass', 'beat', 'pump', 'tearDown', 'book', 'launch', 'settled'):
     setattr(MultiSlotGuiSchedulingTests, _name, base.P0Tests.__dict__[_name])
