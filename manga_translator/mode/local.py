@@ -664,11 +664,12 @@ async def _run_book_lane_multi_slot(args, config_service, slots, verbose=False, 
 
     # Qt's native Windows QGuiApplication must be created on the main thread
     # before slot worker threads enter ConcurrentPipeline.process_batch().
-    try:
-        from manga_translator.rendering.text_render import _ensure_qt_runtime
-        _ensure_qt_runtime()
-    except Exception:
-        pass
+    if config_service is not None:
+        try:
+            from manga_translator.rendering.text_render import _ensure_qt_runtime
+            _ensure_qt_runtime()
+        except Exception:
+            pass
 
     over_memory = memory_guard(getattr(args, 'memory_percent', 0), getattr(args, 'memory_limit', 0))
     state_lock = threading.Lock()

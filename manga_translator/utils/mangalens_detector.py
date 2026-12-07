@@ -715,6 +715,7 @@ class MangaLensBubbleDetector(ModelWrapper):
 _default_detector: Optional[MangaLensBubbleDetector] = None
 _mangalens_result_cache: Dict[Tuple[Any, ...], BubbleDetectionResult] = {}
 _mangalens_cache_lock = threading.Lock()
+_mangalens_infer_lock = threading.RLock()
 _MANGALENS_RESULT_CACHE_MAX = 16
 
 
@@ -848,8 +849,8 @@ def detect_bubbles_with_mangalens(
         if cached is not None:
             return cached
 
-    with SHARED_MODEL_LOCK:
-        detector = get_mangalens_detector(model_path=model_path)
+    detector = get_mangalens_detector(model_path=model_path)
+    with _mangalens_infer_lock:
         result = detector.detect(image, **kwargs)
     if use_cache and cache_key is not None:
         _put_cache(cache_key, result)

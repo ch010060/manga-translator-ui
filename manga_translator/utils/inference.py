@@ -418,11 +418,21 @@ class ModelWrapper(ABC):
                 except Exception:
                     pass
 
+    def _get_infer_lock(self) -> threading.RLock:
+        lock = getattr(self, '_infer_lock', None)
+        if lock is None:
+            with SHARED_MODEL_LOCK:
+                lock = getattr(self, '_infer_lock', None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._infer_lock = lock
+        return lock
+
     async def infer(self, *args, **kwargs):
         '''
         Makes a forward pass through the network.
         '''
-        with SHARED_MODEL_LOCK:
+        with self._get_infer_lock():
             if not self.is_loaded():
                 raise Exception(f'{self._key}: Tried to forward pass without having loaded the model.')
             return await self._infer(*args, **kwargs)

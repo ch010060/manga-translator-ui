@@ -5,7 +5,6 @@ import numpy as np
 
 from ..config import InpainterConfig
 from ..utils import InfererModule, ModelWrapper
-from ..utils.inference import SHARED_MODEL_LOCK
 
 
 class CommonInpainter(InfererModule):
@@ -21,7 +20,7 @@ class OfflineInpainter(CommonInpainter, ModelWrapper):
     _MODEL_SUB_DIR = 'inpainting'
 
     async def _inpaint(self, *args, **kwargs):
-        with SHARED_MODEL_LOCK:
+        with self._get_infer_lock():
             result = await self.infer(*args, **kwargs)
             # ✅ 统一Inpainting内存清理：在修复完成后立即清理
             self._cleanup_memory()

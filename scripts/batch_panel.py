@@ -1427,8 +1427,10 @@ class Panel(QMainWindow):
             if at < 0:
                 continue
             try:
-                event = json.loads(line[at + len(LANE_EVENT_PREFIX):])
+                event, _ = json.JSONDecoder().raw_decode(line[at + len(LANE_EVENT_PREFIX):])
             except ValueError:
+                continue
+            if not isinstance(event, dict):
                 continue
             if event.get('event') == 'lane_exit':
                 leader['lane_exit'] = event

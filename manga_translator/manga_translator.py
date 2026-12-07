@@ -1975,14 +1975,12 @@ class MangaTranslator:
         if device_str.startswith('cuda'):
             try:
                 import torch
-                from .utils.inference import SHARED_MODEL_LOCK
                 if torch.cuda.is_available():
-                    with SHARED_MODEL_LOCK:
-                        if aggressive:
-                            torch.cuda.empty_cache()
-                            if hasattr(torch.cuda, 'ipc_collect'):
-                                torch.cuda.ipc_collect()
-                        torch.cuda.synchronize()
+                    if aggressive:
+                        torch.cuda.empty_cache()
+                        if hasattr(torch.cuda, 'ipc_collect'):
+                            torch.cuda.ipc_collect()
+                    torch.cuda.synchronize()
             except Exception:
                 pass
 

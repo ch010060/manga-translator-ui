@@ -77,6 +77,34 @@ class SharedModelLockTests(unittest.TestCase):
         self.assertEqual(model.max_active_infers, 1)
         self.assertEqual(sorted(results), [6, 14])
 
+    def test_distinct_models_can_infer_concurrently(self):
+        m1, m2 = _CountingModel(), _CountingModel()
+        m1._loaded = m2._loaded = True
+        entered = threading.Barrier(2)
+
+        async def _slow_infer(value):
+            entered.wait(timeout=1.0)
+            return value + 1
+
+        m1._infer = _slow_infer
+        m2._infer = _slow_infer
+        results = []
+
+        def worker(model, val):
+            loop = asyncio.new_event_loop()
+            try:
+                results.append(loop.run_until_complete(model.infer(val)))
+            finally:
+                loop.close()
+
+        t1 = threading.Thread(target=worker, args=(m1, 10))
+        t2 = threading.Thread(target=worker, args=(m2, 20))
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        self.assertEqual(sorted(results), [11, 21])
+
 
 class MultiSlotBookLaneTests(unittest.TestCase):
     def test_two_slots_run_concurrently_with_isolated_translators_and_stdin_refill(self):
@@ -286,6 +314,19 @@ class MultiSlotGuiSchedulingTests(unittest.TestCase):
         self.assertEqual({n: j['status'] for n, j in jobs.items()}, {'a': '已完成', 'b': '已完成'})
         self.assertEqual(len(self.launches()), 1)
         self.assertEqual(self.launches()[0]['slots'], 2)
+
+    def test_lane_events_tolerates_trailing_merged_stderr_on_same_line(self):
+        book_a = self.book('a')
+        job = dict(book=book_a, outputs=[], lane_event=None, lane_waiting=False, event_buf='',
+                   tail='', dynamic_lane=False)
+        job['lane'] = [job]
+        self.window.options = panel.batch.BatchOptions(force=False)
+        payload = json.dumps({'event': 'book_done', 'book': str(book_a), 'error': None,
+                              'success': 2, 'failed': 0, 'skipped': 0, 'total': 2})
+        merged_line = f'prefix [LANE_EVENT] {payload}[manga_translator] [检测+OCR] 线程完成 (2/2)\n'
+        self.window.lane_events(job, merged_line)
+        self.assertIsNotNone(job['lane_event'])
+        self.assertEqual(job['lane_event']['book'], str(book_a))
 
     def test_six_books_use_two_processes_two_slots_and_dynamic_refill(self):
         names = ['a', 'b', 'c', 'd', 'e', 'f']
