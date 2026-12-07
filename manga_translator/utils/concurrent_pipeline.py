@@ -953,9 +953,14 @@ class ConcurrentPipeline:
                     with self._results_lock:
                         self._results.append(ctx)
 
-                    # 清理内存 - 调用统一清理函数
+                    # 清理内存 - 调用统一清理函数（页尾 GC 按页数/RSS 水位触发，书尾 end_book 无条件全量 GC）
                     logger.debug(f"[渲染] 清理内存: {ctx.image_name}")
-                    self.translator._cleanup_context_memory(ctx, keep_result=True)
+                    run_gc = (
+                        self.translator._should_run_page_gc()
+                        if hasattr(self.translator, '_should_run_page_gc')
+                        else True
+                    )
+                    self.translator._cleanup_context_memory(ctx, keep_result=True, gc_collect=run_gc)
 
                     # 清理base_contexts
                     with self._lock:
