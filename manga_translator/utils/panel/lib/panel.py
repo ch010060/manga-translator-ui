@@ -304,28 +304,29 @@ class Panel:
 
 		# Compose modified polygon to optimise splits
 		original_polygon = np.copy(self.polygon)
-		polygon = np.ndarray(shape = (0, 1, 2), dtype = int, order = 'F')
+		poly_dots = []
 		intermediary_dots = []
 		extra_dots = []
+		orig_len = len(original_polygon)
 
-		for i in range(len(original_polygon)):
-			j = (i + 1) % len(original_polygon)
-			dot1 = tuple(original_polygon[i][0])
-			dot2 = tuple(original_polygon[j][0])
+		for i in range(orig_len):
+			j = (i + 1) % orig_len
+			dot1 = (int(original_polygon[i][0][0]), int(original_polygon[i][0][1]))
+			dot2 = (int(original_polygon[j][0][0]), int(original_polygon[j][0][1]))
 			seg = Segment(dot1, dot2)
 
 			# merge nearby dots together
-			if seg.dist_x() < min_dist_between_dots_x and seg.dist_y() < min_dist_between_dots_y:
+			if seg._adx < min_dist_between_dots_x and seg._ady < min_dist_between_dots_y:
 				original_polygon[j][0] = seg.center()
 				continue
 
-			polygon = np.append(polygon, [[dot1]], axis = 0)
+			poly_dots.append(dot1)
 
 			# Add dots on *long* edges, by projecting other polygon dots on this segment
 			add_dots = []
 
 			# should be splittable in [dot1, dot1b(?), projected_dot3, dot2b(?), dot2]
-			if seg.dist() < dots_along_lines_dist * 2:
+			if seg._dist < dots_along_lines_dist * 2:
 				continue
 
 			for k, dot3 in enumerate(original_polygon):
@@ -339,8 +340,9 @@ class Panel:
 					continue
 
 				# dot3 should be close to current segment − distance(dot3, projected_dot3) should be short
-				project = Segment(dot3[0], projected_dot3)
-				if project.dist_x() > max_dist_x or project.dist_y() > max_dist_y:
+				d3x = int(dot3[0][0]) - projected_dot3[0]
+				d3y = int(dot3[0][1]) - projected_dot3[1]
+				if (d3x if d3x >= 0 else -d3x) > max_dist_x or (d3y if d3y >= 0 else -d3y) > max_dist_y:
 					continue
 
 				# append dot3 as intermediary dot on segment(dot1, dot2)
@@ -348,42 +350,49 @@ class Panel:
 				intermediary_dots.append(projected_dot3)
 
 			# Add also a dot near each end of the segment (provoke segment matching)
-			alpha_x = math.acos(seg.dist_x(keep_sign = True) / seg.dist())
-			alpha_y = math.asin(seg.dist_y(keep_sign = True) / seg.dist())
+			alpha_x = math.acos(seg._dx / seg._dist)
+			alpha_y = math.asin(seg._dy / seg._dist)
 			dist_x = int(math.cos(alpha_x) * dots_along_lines_dist)
 			dist_y = int(math.sin(alpha_y) * dots_along_lines_dist)
 
 			dot1b = (dot1[0] + dist_x, dot1[1] + dist_y)
-			# if len(intermediary_dots) == 0 or Segment(dot1b, intermediary_dots[0]).dist() > dots_along_lines_dist:
 			add_dots.append(dot1b)
 			extra_dots.append(dot1b)
 
 			dot2b = (dot2[0] - dist_x, dot2[1] - dist_y)
-			# if len(intermediary_dots) == 0 or Segment(dot2b, intermediary_dots[-1]).dist() > dots_along_lines_dist:
 			add_dots.append(dot2b)
 			extra_dots.append(dot2b)
 
-			for dot in sorted(add_dots, key = lambda dot: Segment(dot1, dot).dist()):
-				polygon = np.append(polygon, [[dot]], axis = 0)
+			d1x, d1y = dot1
+			for dot in sorted(add_dots, key = lambda dot: math.hypot(dot[0] - d1x, dot[1] - d1y)):
+				poly_dots.append(dot)
 
 		# Re-merge nearby dots together
-		original_polygon = np.copy(polygon)
-		polygon = np.ndarray(shape = (0, 1, 2), dtype = int, order = 'F')
+		orig_dots = [list(d) for d in poly_dots]
+		final_dots = []
+		n_orig = len(orig_dots)
 
-		for i in range(len(original_polygon)):
-			j = (i + 1) % len(original_polygon)
-			dot1 = tuple(original_polygon[i][0])
-			dot2 = tuple(original_polygon[j][0])
+		for i in range(n_orig):
+			j = (i + 1) % n_orig
+			dot1 = (orig_dots[i][0], orig_dots[i][1])
+			dot2 = (orig_dots[j][0], orig_dots[j][1])
 			seg = Segment(dot1, dot2)
 
 			# merge nearby dots together
-			if seg.dist_x() < min_dist_between_dots_x and seg.dist_y() < min_dist_between_dots_y:
-				intermediary_dots = [dot for dot in intermediary_dots if dot not in [dot1, dot2]]
-				extra_dots = [dot for dot in extra_dots if dot not in [dot1, dot2]]
-				original_polygon[j][0] = seg.center()
+			if seg._adx < min_dist_between_dots_x and seg._ady < min_dist_between_dots_y:
+				intermediary_dots = [dot for dot in intermediary_dots if dot not in (dot1, dot2)]
+				extra_dots = [dot for dot in extra_dots if dot not in (dot1, dot2)]
+				cx, cy = seg.center()
+				orig_dots[j][0] = cx
+				orig_dots[j][1] = cy
 				continue
 
-			polygon = np.append(polygon, [[dot1]], axis = 0)
+			final_dots.append(dot1)
+
+		if final_dots:
+			polygon = np.array(final_dots, dtype = int).reshape(-1, 1, 2)
+		else:
+			polygon = np.ndarray(shape = (0, 1, 2), dtype = int)
 
 		Debug.draw_polygon(polygon)
 		Debug.draw_dots(intermediary_dots, Debug.colours['red'])
@@ -391,58 +400,141 @@ class Panel:
 		Debug.add_image(f"Composed polygon {self} ({len(polygon)} dots, {len(intermediary_dots)} intermediary)")
 
 		# Find dots nearby one another
+		n_poly = len(final_dots)
+		if n_poly <= min_hops:
+			return None
+
+		xs = [d[0] for d in final_dots]
+		ys = [d[1] for d in final_dots]
 		nearby_dots = []
 
-		for i in range(len(polygon) - min_hops):
-			for j in range(i + min_hops, len(polygon)):
-				dot1 = polygon[i][0]
-				dot2 = polygon[j][0]
-				seg = Segment(dot1, dot2)
+		for i in range(n_poly - min_hops):
+			xi = xs[i]
+			yi = ys[i]
+			for j in range(i + min_hops, n_poly):
+				dx = xi - xs[j]
+				if (dx if dx >= 0 else -dx) <= max_dist_x:
+					dy = yi - ys[j]
+					if (dy if dy >= 0 else -dy) <= max_dist_y:
+						nearby_dots.append((i, j))
 
-				if seg.dist_x() <= max_dist_x and seg.dist_y() <= max_dist_y:
-					nearby_dots.append([i, j])
-
-		if len(nearby_dots) == 0:
+		if not nearby_dots:
 			return None
 
 		Debug.draw_nearby_dots(polygon, nearby_dots)
 		Debug.add_image(f"Nearby dots ({len(nearby_dots)})")
 
+		# Precompute prefix/suffix min/max to filter invalid splits in O(1) before slicing polygons
+		pref_min_x = [0] * n_poly
+		pref_max_x = [0] * n_poly
+		pref_min_y = [0] * n_poly
+		pref_max_y = [0] * n_poly
+		mnx = mxx = xs[0]
+		mny = mxy = ys[0]
+		for idx in range(n_poly):
+			vx, vy = xs[idx], ys[idx]
+			if vx < mnx: mnx = vx
+			elif vx > mxx: mxx = vx
+			if vy < mny: mny = vy
+			elif vy > mxy: mxy = vy
+			pref_min_x[idx] = mnx
+			pref_max_x[idx] = mxx
+			pref_min_y[idx] = mny
+			pref_max_y[idx] = mxy
+
+		suff_min_x = [0] * n_poly
+		suff_max_x = [0] * n_poly
+		suff_min_y = [0] * n_poly
+		suff_max_y = [0] * n_poly
+		mnx = mxx = xs[-1]
+		mny = mxy = ys[-1]
+		for idx in range(n_poly - 1, -1, -1):
+			vx, vy = xs[idx], ys[idx]
+			if vx < mnx: mnx = vx
+			elif vx > mxx: mxx = vx
+			if vy < mny: mny = vy
+			elif vy > mxy: mxy = vy
+			suff_min_x[idx] = mnx
+			suff_max_x[idx] = mxx
+			suff_min_y[idx] = mny
+			suff_max_y[idx] = mxy
+
+		min_panel_w = self.page.img_size[0] * self.page.small_panel_ratio
+		min_panel_h = self.page.img_size[1] * self.page.small_panel_ratio
+		sx, sy, sr, sb = self.x, self.y, self.r, self.b
+		xs_arr = polygon[:, 0, 0]
+		ys_arr = polygon[:, 0, 1]
+
 		splits = []
-		for dots in nearby_dots:
-			poly1len = len(polygon) - dots[1] + dots[0]
-			poly2len = dots[1] - dots[0]
+		for d0, d1 in nearby_dots:
+			poly1len = n_poly - d1 + d0
+			poly2len = d1 - d0
 
 			# A panel should have at least three edges
-			if min(poly1len, poly2len) <= 2:
+			if poly1len <= 2 or poly2len <= 2:
 				continue
 
-			# Construct two subpolygons by distributing the dots around our nearby dots
-			poly1 = np.zeros(shape = (poly1len, 1, 2), dtype = int)
-			poly2 = np.zeros(shape = (poly2len, 1, 2), dtype = int)
+			# Exact cv.boundingRect equivalents for integer polygons: r = max_x + 1, b = max_y + 1
+			if d1 + 1 < n_poly:
+				a, b = pref_min_x[d0], suff_min_x[d1 + 1]
+				x1 = a if a < b else b
+				a, b = pref_max_x[d0], suff_max_x[d1 + 1]
+				r1 = (a if a > b else b) + 1
+				a, b = pref_min_y[d0], suff_min_y[d1 + 1]
+				y1 = a if a < b else b
+				a, b = pref_max_y[d0], suff_max_y[d1 + 1]
+				b1 = (a if a > b else b) + 1
+			else:
+				x1 = pref_min_x[d0]
+				r1 = pref_max_x[d0] + 1
+				y1 = pref_min_y[d0]
+				b1 = pref_max_y[d0] + 1
 
-			x = y = 0
-			for i in range(len(polygon)):
-				if i <= dots[0] or i > dots[1]:
-					poly1[x][0] = polygon[i]
-					x += 1
-				else:
-					poly2[y][0] = polygon[i]
-					y += 1
-
-			panel1 = Panel(self.page, polygon = poly1)
-			panel2 = Panel(self.page, polygon = poly2)
-
-			if panel1.is_small() or panel2.is_small():
+			w1 = r1 - x1
+			h1 = b1 - y1
+			if w1 < min_panel_w or h1 < min_panel_h:
 				continue
 
-			if panel1 == self or panel2 == self:
+			s2x = xs_arr[d0 + 1:d1 + 1]
+			s2y = ys_arr[d0 + 1:d1 + 1]
+			x2 = int(s2x.min())
+			r2 = int(s2x.max()) + 1
+			y2 = int(s2y.min())
+			b2 = int(s2y.max()) + 1
+			w2 = r2 - x2
+			h2 = b2 - y2
+			if w2 < min_panel_w or h2 < min_panel_h:
 				continue
 
-			if panel1.overlaps(panel2):
+			wt1, ht1 = w1 / 10, h1 / 10
+			if abs(x1 - sx) < wt1 and abs(y1 - sy) < ht1 and abs(r1 - sr) < wt1 and abs(b1 - sb) < ht1:
 				continue
 
-			split_segment = Segment.along_polygon(polygon, dots[0], dots[1])
+			wt2, ht2 = w2 / 10, h2 / 10
+			if abs(x2 - sx) < wt2 and abs(y2 - sy) < ht2 and abs(r2 - sr) < wt2 and abs(b2 - sb) < ht2:
+				continue
+
+			if not (x1 > r2 or x2 > r1 or y1 > b2 or y2 > b1):
+				ox = x1 if x1 > x2 else x2
+				oy = y1 if y1 > y2 else y2
+				or_ = r1 if r1 < r2 else r2
+				ob = b1 if b1 < b2 else b2
+				a1 = w1 * h1
+				a2 = w2 * h2
+				min_area = a1 if a1 < a2 else a2
+				if min_area == 0 or ((or_ - ox) * (ob - oy)) / min_area > 0.1:
+					continue
+
+			if d1 + 1 < n_poly:
+				poly1 = np.concatenate((polygon[:d0 + 1], polygon[d1 + 1:]), axis = 0)
+			else:
+				poly1 = polygon[:d0 + 1].copy()
+			poly2 = polygon[d0 + 1:d1 + 1].copy()
+
+			panel1 = Panel(self.page, xywh = [x1, y1, w1, h1], polygon = poly1)
+			panel2 = Panel(self.page, xywh = [x2, y2, w2, h2], polygon = poly2)
+
+			split_segment = Segment.along_polygon(polygon, d0, d1)
 			split = Split(self, panel1, panel2, split_segment)
 			if split not in splits:
 				splits.append(split)
