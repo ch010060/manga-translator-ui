@@ -349,39 +349,44 @@ def _font_descriptor(path: str) -> LayoutFontDescriptor:
     if descriptor:
         return descriptor
 
-    if path not in _font_registration_cache:
+    with _qt_runtime_lock:
+        descriptor = _font_descriptor_cache.get(path)
+        if descriptor:
+            return descriptor
+
+        if path not in _font_registration_cache:
+            try:
+                _font_registration_cache[path] = QFontDatabase.addApplicationFont(path)
+            except Exception:
+                _font_registration_cache[path] = -1
+
+        family = ''
+        style = ''
         try:
-            _font_registration_cache[path] = QFontDatabase.addApplicationFont(path)
-        except Exception:
-            _font_registration_cache[path] = -1
-
-    family = ''
-    style = ''
-    try:
-        raw = _raw_font(path, _QT_FONT_PROBE_SIZE)
-        if raw.isValid():
-            family = raw.familyName() or ''
-            style = raw.styleName() or ''
-    except Exception:
-        pass
-
-    if not family:
-        font_id = _font_registration_cache.get(path, -1)
-        if font_id != -1:
-            families = QFontDatabase.applicationFontFamilies(font_id)
-            if families:
-                family = families[0]
-        if not family:
-            raw = QRawFont(path, _QT_FONT_PROBE_SIZE)
+            raw = _raw_font(path, _QT_FONT_PROBE_SIZE)
             if raw.isValid():
                 family = raw.familyName() or ''
-                style = style or raw.styleName() or ''
+                style = raw.styleName() or ''
+        except Exception:
+            pass
 
-    if not family:
-        raise RuntimeError(f'Could not resolve Qt font family: {path}')
-    descriptor = LayoutFontDescriptor(family=family, style=style)
-    _font_descriptor_cache[path] = descriptor
-    return descriptor
+        if not family:
+            font_id = _font_registration_cache.get(path, -1)
+            if font_id != -1:
+                families = QFontDatabase.applicationFontFamilies(font_id)
+                if families:
+                    family = families[0]
+            if not family:
+                raw = QRawFont(path, _QT_FONT_PROBE_SIZE)
+                if raw.isValid():
+                    family = raw.familyName() or ''
+                    style = style or raw.styleName() or ''
+
+        if not family:
+            raise RuntimeError(f'Could not resolve Qt font family: {path}')
+        descriptor = LayoutFontDescriptor(family=family, style=style)
+        _font_descriptor_cache[path] = descriptor
+        return descriptor
 
 
 def _refresh_font_selection(state: FontState):

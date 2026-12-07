@@ -4,6 +4,7 @@ import numpy as np
 
 from ..config import Ocr, OcrConfig
 from ..utils import Quadrilateral
+from ..utils.inference import SHARED_MODEL_LOCK
 from .common import CommonOCR, OfflineOCR
 from .model_48px import Model48pxOCR
 
@@ -95,13 +96,14 @@ def get_ocr(key: Ocr, *args, **kwargs) -> CommonOCR:
     if key not in OCRS:
         raise ValueError(f'Could not find OCR for: "{key}". Choose from the following: %s' % ','.join(OCRS))
     # Use cache to avoid reloading models in the same translation session
-    if key not in ocr_cache:
-        ocr_class = OCRS[key]
-        # 处理延迟导入的情况
-        if not isinstance(ocr_class, type):
-            ocr_class = ocr_class()  # 调用函数获取真正的类
-        ocr_cache[key] = ocr_class(*args, **kwargs)
-    return ocr_cache[key]
+    with SHARED_MODEL_LOCK:
+        if key not in ocr_cache:
+            ocr_class = OCRS[key]
+            # 处理延迟导入的情况
+            if not isinstance(ocr_class, type):
+                ocr_class = ocr_class()  # 调用函数获取真正的类
+            ocr_cache[key] = ocr_class(*args, **kwargs)
+        return ocr_cache[key]
 
 async def prepare(ocr_key: Ocr, device: str = 'cpu'):
     ocr = get_ocr(ocr_key)

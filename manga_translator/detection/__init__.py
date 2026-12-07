@@ -5,6 +5,7 @@ import numpy as np
 
 from ..config import Detector
 from ..utils import Quadrilateral
+from ..utils.inference import SHARED_MODEL_LOCK
 from .common import CommonDetector, OfflineDetector
 from .default import DefaultDetector
 from .none import NoneDetector
@@ -39,12 +40,13 @@ detector_cache = {}
 def get_detector(key: Detector, *args, **kwargs) -> CommonDetector:
     if key not in DETECTORS:
         raise ValueError(f'Could not find detector for: "{key}". Choose from the following: %s' % ','.join(DETECTORS))
-    if not detector_cache.get(key):
-        detector = DETECTORS[key]
-        if not isinstance(detector, type):
-            detector = detector()
-        detector_cache[key] = detector(*args, **kwargs)
-    return detector_cache[key]
+    with SHARED_MODEL_LOCK:
+        if not detector_cache.get(key):
+            detector = DETECTORS[key]
+            if not isinstance(detector, type):
+                detector = detector()
+            detector_cache[key] = detector(*args, **kwargs)
+        return detector_cache[key]
 
 async def prepare(detector_key: Detector):
     detector = get_detector(detector_key)
@@ -110,9 +112,10 @@ async def dispatch(detector_key: Detector, image: np.ndarray, detect_size: int, 
 
 def get_detector_instance(key: str, detector_class):
     """获取或创建检测器实例（用于辅助检测器）"""
-    if key not in detector_cache:
-        detector_cache[key] = detector_class()
-    return detector_cache[key]
+    with SHARED_MODEL_LOCK:
+        if key not in detector_cache:
+            detector_cache[key] = detector_class()
+        return detector_cache[key]
 
 def _get_box_label(box: Quadrilateral) -> Optional[str]:
     label = getattr(box, 'det_label', None)

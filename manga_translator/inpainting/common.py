@@ -5,6 +5,7 @@ import numpy as np
 
 from ..config import InpainterConfig
 from ..utils import InfererModule, ModelWrapper
+from ..utils.inference import SHARED_MODEL_LOCK
 
 
 class CommonInpainter(InfererModule):
@@ -20,10 +21,11 @@ class OfflineInpainter(CommonInpainter, ModelWrapper):
     _MODEL_SUB_DIR = 'inpainting'
 
     async def _inpaint(self, *args, **kwargs):
-        result = await self.infer(*args, **kwargs)
-        # ✅ 统一Inpainting内存清理：在修复完成后立即清理
-        self._cleanup_memory()
-        return result
+        with SHARED_MODEL_LOCK:
+            result = await self.infer(*args, **kwargs)
+            # ✅ 统一Inpainting内存清理：在修复完成后立即清理
+            self._cleanup_memory()
+            return result
     
     def _cleanup_memory(self):
         """统一的Inpainting显存清理方法，在每次推理后立即归还 CUDA 缓存（Python 全量 GC 由页尾边界负责）。"""

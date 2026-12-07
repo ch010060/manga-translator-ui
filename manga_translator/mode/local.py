@@ -8,7 +8,9 @@ import argparse
 import asyncio
 import multiprocessing
 import os
+import queue
 import sys
+import threading
 from pathlib import Path
 
 # 添加项目根目录到 Python 路径
@@ -85,6 +87,10 @@ def parse_args():
     # 并发模式参数
     parser.add_argument('--book-lane', action='store_true',
                         help='每個 -i 路徑視為獨立一本書，在同一程序內依序處理（模型只載入一次，批次不跨書）')
+    parser.add_argument('--book-lane-stdin', action='store_true',
+                        help='持久 Lane 完成後從 stdin 接收下一本書的 JSON 路徑')
+    parser.add_argument('--book-lane-slots', type=int, default=1,
+                        help='單一持久 Lane 程序內同時並行翻譯的書數（共享一套 GPU 模型，各書上下文獨立，預設：1）')
     parser.add_argument('--concurrent', action='store_true',
                         help='启用并发流水线模式（检测、OCR、翻译、渲染并行处理）')
     
@@ -156,52 +162,53 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
         set_log_level,
     )
     
-    init_logging()
-    if verbose:
-        set_log_level(logging.DEBUG)
-    else:
-        set_log_level(logging.INFO)
-    
-    # 确保 manga_translator 的日志也输出到控制台
-    manga_logger = logging.getLogger('manga_translator')
-    manga_logger.setLevel(logging.DEBUG if verbose else logging.INFO)
-    
-    # 添加控制台 handler（如果还没有）
-    if not any(isinstance(h, logging.StreamHandler) for h in manga_logger.handlers):
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
-        formatter = logging.Formatter('[%(name)s] %(message)s')
-        console_handler.setFormatter(formatter)
-        manga_logger.addHandler(console_handler)
-    
-    # 添加文件日志（与 Qt UI 相同位置和格式）
-    from datetime import datetime
-    
-    log_dir = ROOT_DIR / 'result'
-    log_dir.mkdir(exist_ok=True)
-    
-    # 生成带时间戳的日志文件名（与 Qt UI 格式一致）
-    timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
-    log_file = log_dir / f'log_{timestamp}.txt'
-    
-    # 检查是否已添加文件 handler
-    has_file_handler = any(
-        isinstance(h, logging.FileHandler)
-        for h in logging.root.handlers
-    )
-    
-    if not has_file_handler:
-        file_handler = logging.FileHandler(
-            str(log_file),
-            encoding='utf-8'
+    with _LOGGING_INIT_LOCK:
+        init_logging()
+        if verbose:
+            set_log_level(logging.DEBUG)
+        else:
+            set_log_level(logging.INFO)
+        
+        # 确保 manga_translator 的日志也输出到控制台
+        manga_logger = logging.getLogger('manga_translator')
+        manga_logger.setLevel(logging.DEBUG if verbose else logging.INFO)
+        
+        # 添加控制台 handler（如果还没有）
+        if not any(isinstance(h, logging.StreamHandler) for h in manga_logger.handlers):
+            console_handler = logging.StreamHandler()
+            console_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+            formatter = logging.Formatter('[%(name)s] %(message)s')
+            console_handler.setFormatter(formatter)
+            manga_logger.addHandler(console_handler)
+        
+        # 添加文件日志（与 Qt UI 相同位置和格式）
+        from datetime import datetime
+        
+        log_dir = ROOT_DIR / 'result'
+        log_dir.mkdir(exist_ok=True)
+        
+        # 生成带时间戳的日志文件名（与 Qt UI 格式一致）
+        timestamp = datetime.now().strftime('%Y%m%d%H%M%S')
+        log_file = log_dir / f'log_{timestamp}.txt'
+        
+        # 检查是否已添加文件 handler
+        has_file_handler = any(
+            isinstance(h, logging.FileHandler)
+            for h in logging.root.handlers
         )
-        file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
-        file_formatter = logging.Formatter(
-            '%(asctime)s - %(levelname)s - [%(name)s] - %(message)s'
-        )
-        file_handler.setFormatter(file_formatter)
-        logging.root.addHandler(file_handler)
-        print(f"📝 日志文件: {log_file}")
+        
+        if not has_file_handler:
+            file_handler = logging.FileHandler(
+                str(log_file),
+                encoding='utf-8'
+            )
+            file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+            file_formatter = logging.Formatter(
+                '%(asctime)s - %(levelname)s - [%(name)s] - %(message)s'
+            )
+            file_handler.setFormatter(file_formatter)
+            logging.root.addHandler(file_handler)
+            print(f"📝 日志文件: {log_file}")
     
     logger = get_logger('local')
     
@@ -644,6 +651,162 @@ async def translate_files(input_paths, output_dir, config_service, verbose=False
 
 
 LANE_EVENT_PREFIX = '[LANE_EVENT] '
+_LOGGING_INIT_LOCK = threading.Lock()
+
+
+async def _run_book_lane_multi_slot(args, config_service, slots, verbose=False, overwrite=False):
+    """Run up to `slots` independent books concurrently inside one process sharing loaded GPU models.
+
+    Each slot thread owns its own event loop and MangaTranslator instance so per-book
+    translation history, cancel callbacks, and end_book() cleanup never cross between books.
+    """
+    import json
+
+    # Qt's native Windows QGuiApplication must be created on the main thread
+    # before slot worker threads enter ConcurrentPipeline.process_batch().
+    try:
+        from manga_translator.rendering.text_render import _ensure_qt_runtime
+        _ensure_qt_runtime()
+    except Exception:
+        pass
+
+    over_memory = memory_guard(getattr(args, 'memory_percent', 0), getattr(args, 'memory_limit', 0))
+    state_lock = threading.Lock()
+    emit_lock = threading.Lock()
+    tripped = {}
+    failed_books = [0]
+    books_started = [0]
+    remaining_books = []
+    stdin_error = []
+
+    def cancel_check():
+        with state_lock:
+            if 'reason' not in tripped:
+                reason = over_memory()
+                if reason:
+                    tripped['reason'] = reason
+            return 'reason' in tripped
+
+    def emit(event):
+        with emit_lock:
+            print(LANE_EVENT_PREFIX + json.dumps(event, ensure_ascii=False), flush=True)
+
+    book_queue = queue.Queue()
+    for book in args.input:
+        book_queue.put(book)
+
+    use_stdin = bool(getattr(args, 'book_lane_stdin', False))
+    if use_stdin:
+        def _feed_stdin():
+            try:
+                for line in sys.stdin:
+                    path = json.loads(line)
+                    if not isinstance(path, str) or not path:
+                        raise ValueError('Lane book path must be a nonempty JSON string')
+                    book_queue.put(path)
+            except Exception as exc:
+                stdin_error.append(exc)
+            finally:
+                for _ in range(slots):
+                    book_queue.put(None)
+
+        stdin_thread = threading.Thread(target=_feed_stdin, name='LaneStdinReader', daemon=True)
+        stdin_thread.start()
+    else:
+        stdin_thread = None
+        for _ in range(slots):
+            book_queue.put(None)
+
+    def _slot_worker():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        translator = None
+        try:
+            while True:
+                try:
+                    book = book_queue.get(timeout=0.2)
+                except queue.Empty:
+                    with state_lock:
+                        if 'reason' in tripped:
+                            break
+                    continue
+                if book is None:
+                    break
+                with state_lock:
+                    should_stop = 'reason' in tripped
+                    if not should_stop and books_started[0] > 0:
+                        reason = over_memory()
+                        if reason:
+                            tripped['reason'] = reason
+                            should_stop = True
+                    if should_stop:
+                        remaining_books.append(book)
+                        for _ in range(slots):
+                            book_queue.put(None)
+                        break
+                    books_started[0] += 1
+
+                stats, error, interrupted = {}, None, None
+                try:
+                    stats = loop.run_until_complete(
+                        translate_files([book], getattr(args, 'output', None), config_service,
+                                        verbose=verbose, overwrite=overwrite, args=args,
+                                        translator=translator, cancel_check=cancel_check)
+                    ) or {}
+                    translator = stats.get('translator') or translator
+                    error = stats.get('error')
+                except asyncio.CancelledError:
+                    with state_lock:
+                        reason = tripped.get('reason')
+                    if reason is None:
+                        raise
+                    interrupted, error = 'memory', f'interrupted: {reason}'
+                except Exception as exc:
+                    error = f'{type(exc).__name__}: {exc}'
+                finally:
+                    if translator is not None:
+                        translator.end_book()
+
+                event = {'event': 'book_done', 'book': os.path.abspath(book), 'error': error,
+                         'interrupted': interrupted,
+                         'warning_pages': stats.get('warning_pages', []),
+                         **{k: stats.get(k, 0) for k in ('success', 'failed', 'skipped', 'total', 'warnings')}}
+                with state_lock:
+                    failed_books[0] += bool(error or event['failed'])
+                emit(event)
+                if interrupted:
+                    for _ in range(slots):
+                        book_queue.put(None)
+                    break
+        finally:
+            asyncio.set_event_loop(None)
+            loop.close()
+
+    workers = [
+        threading.Thread(target=_slot_worker, name=f'BookLaneSlot-{idx + 1}')
+        for idx in range(slots)
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        await asyncio.to_thread(worker.join)
+    if stdin_thread is not None and not tripped:
+        await asyncio.to_thread(stdin_thread.join, 1.0)
+    if stdin_error and not tripped:
+        raise stdin_error[0]
+
+    if 'reason' in tripped:
+        while True:
+            try:
+                queued = book_queue.get_nowait()
+            except queue.Empty:
+                break
+            if queued is not None:
+                remaining_books.append(queued)
+        emit({'event': 'lane_exit', 'reason': 'memory', 'detail': tripped['reason'],
+              'remaining': [os.path.abspath(b) for b in remaining_books]})
+        return LANE_MEMORY_EXIT
+    return failed_books[0]
 
 
 async def run_book_lane(args, config_service, verbose=False, overwrite=False):
@@ -653,6 +816,9 @@ async def run_book_lane(args, config_service, verbose=False, overwrite=False):
     end_book() resets per-book state between books. One JSON event per book goes to
     stdout; it is a notification only, callers must still validate outputs.
     """
+    slots = max(1, int(getattr(args, 'book_lane_slots', 1) or 1))
+    if slots > 1:
+        return await _run_book_lane_multi_slot(args, config_service, slots, verbose=verbose, overwrite=overwrite)
     import json
     over_memory = memory_guard(getattr(args, 'memory_percent', 0), getattr(args, 'memory_limit', 0))
     tripped = {}

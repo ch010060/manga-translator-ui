@@ -81,6 +81,8 @@ def create_parser():
                              help='每個 -i 路徑視為獨立一本書，在同一程序內依序處理（模型只載入一次，批次不跨書）')
     local_parser.add_argument('--book-lane-stdin', action='store_true',
                              help='持久 Lane 完成後從 stdin 接收下一本書的 JSON 路徑')
+    local_parser.add_argument('--book-lane-slots', type=int, default=1,
+                             help='單一持久 Lane 程序內同時並行翻譯的書數（共享一套 GPU 模型，各書上下文獨立，預設：1）')
     local_parser.add_argument('--max-image-height', type=int, default=0,
                              help='等比例限制處理圖片高度，0 保持原尺寸')
     local_parser.add_argument('--concurrent', action='store_true',

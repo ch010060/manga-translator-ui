@@ -4,6 +4,7 @@ import cv2
 import numpy as np
 
 from ..config import Inpainter, InpainterConfig
+from ..utils.inference import SHARED_MODEL_LOCK
 from .common import CommonInpainter, OfflineInpainter
 from .inpainting_lama_mpe import LamaLargeInpainter, LamaMPEInpainter
 from .none import NoneInpainter
@@ -52,12 +53,13 @@ INPAINT_SPLIT_RATIO = 3.0
 def get_inpainter(key: Inpainter, *args, **kwargs) -> CommonInpainter:
     if key not in INPAINTERS:
         raise ValueError(f'Could not find inpainter for: "{key}". Choose from the following: %s' % ','.join(INPAINTERS))
-    if not inpainter_cache.get(key):
-        inpainter = INPAINTERS[key]
-        if not isinstance(inpainter, type):
-            inpainter = inpainter()
-        inpainter_cache[key] = inpainter(*args, **kwargs)
-    return inpainter_cache[key]
+    with SHARED_MODEL_LOCK:
+        if not inpainter_cache.get(key):
+            inpainter = INPAINTERS[key]
+            if not isinstance(inpainter, type):
+                inpainter = inpainter()
+            inpainter_cache[key] = inpainter(*args, **kwargs)
+        return inpainter_cache[key]
 
 async def prepare(inpainter_key: Inpainter, device: str = 'cpu', force_torch: bool = False):
     inpainter = get_inpainter(inpainter_key)
