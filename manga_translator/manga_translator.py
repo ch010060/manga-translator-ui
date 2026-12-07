@@ -11,7 +11,6 @@ from typing import Any, List, Optional
 
 import cv2
 import langcodes
-import matplotlib
 import numpy as np
 import py3langid as langid
 import regex as re
@@ -37,9 +36,6 @@ from .utils import (
 )
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import ensure_filter_list_exists, match_filter
-
-matplotlib.use('Agg')  # 使用非GUI后端
-from matplotlib import cm
 
 from .colorization import dispatch as dispatch_colorization
 from .colorization import prepare as prepare_colorization
@@ -3138,6 +3134,10 @@ class MangaTranslator:
             mask_normalized = np.clip((mask_normalized - vmin) / (vmax - vmin), 0, 1)
         
         # 应用颜色映射（使用jet colormap）
+        import matplotlib
+        matplotlib.use('Agg')  # 使用非GUI后端
+        from matplotlib import cm
+
         colormap = cm.get_cmap('jet')
         colored_mask = colormap(mask_normalized)
         
