@@ -509,6 +509,7 @@ class ConcurrentPipeline:
             self.stop_workers = True
         finally:
             self.translation_thread_done = True
+            self.inpaint_queue.put(None)
             logger.info("[翻译线程] 停止")
     
     async def _process_translation_batch(self, batch: List[tuple]):
@@ -639,27 +640,27 @@ class ConcurrentPipeline:
                         break
                     
                     # 检查是否完成所有任务。
-                    # 翻译线程可能在首轮修复队列清空后才发现 region 被过滤，
-                    # 并投递 redo 修复任务；必须等翻译线程结束后才可退出。
+                    # 翻译线程在投递完所有 redo 任务后才置位 translation_thread_done，
+                    # 因此两者均完成且队列为空时无需额外 sleep 即可安全退出。
                     if (
                         self.detection_ocr_done
                         and self.translation_thread_done
                         and self.inpaint_queue.empty()
                     ):
-                        await asyncio.sleep(0.5)
-                        self._check_cancelled_or_raise("修复", f"已完成 {inpaint_count}/{self.total_images}")
-                        if self.translation_thread_done and self.inpaint_queue.empty():
-                            logger.info(f"[修复线程] 所有任务已完成 ({inpaint_count}/{self.total_images})")
-                            break
+                        logger.info(f"[修复线程] 所有任务已完成 ({inpaint_count}/{self.total_images})")
+                        break
                     
                     # 尝试获取任务
                     try:
-                        image_name, config, is_redo = self.inpaint_queue.get(timeout=1.0)
+                        item = self.inpaint_queue.get(timeout=0.05)
                     except queue.Empty:
                         if self.has_critical_error:
                             logger.warning("[修复] 检测到严重错误，停止等待")
                             break
                         continue
+                    if item is None:
+                        continue
+                    image_name, config, is_redo = item
 
                     with self._lock:
                         ctx = self.base_contexts.get(image_name)
@@ -826,9 +827,12 @@ class ConcurrentPipeline:
                         logger.warning(f"[渲染] 检测到严重错误，停止渲染 (已完成 {rendered_count}/{self.total_images})")
                         break
                     
+                    if rendered_count >= self.total_images:
+                        break
+
                     # 尝试获取任务
                     try:
-                        ctx, config = self.render_queue.get(timeout=1.0)
+                        ctx, config = self.render_queue.get(timeout=0.1)
                     except queue.Empty:
                         # 检查是否应该退出
                         if self.stop_workers:
