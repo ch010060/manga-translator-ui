@@ -45,6 +45,7 @@ LANE_EVENT_PREFIX = '[LANE_EVENT] '  # printed by `local --book-lane`, one JSON 
 LANE_STOP = '__lane__'  # stop reason for a lane leader stopped on behalf of another book
 LANE_MEMORY_REQUEUES = 3  # per book, only when the book was running when the RAM limit stopped the lane
 LANE_MEMORY_STREAK = 5  # consecutive RAM-limit lane exits with no book completed -> stop scheduling
+LANE_TAIL_WARM_PAGES = 4  # avoid cold-starting a lane when a warm lane with spare slots is <= this many pages away
 # Batch Console defaults validated on Windows RTX 5090 with Sakura server resident:
 # 3 concurrent lanes, 1 page per batch, 4 books per lane, internal pipelines enabled. GUI-only: the headless
 # CLI keeps its own parse_args() defaults.
@@ -1254,6 +1255,7 @@ class Panel(QMainWindow):
         self.ended = None
         self.batch_stopped = False
         self.lane_memory_streak = 0
+        self.lanes_launched = 0
         self.stats.setStyleSheet('')
         selected_ids = {id(job) for job in selected}
         for job, outputs in zip(self.jobs, output_sets):
@@ -1271,16 +1273,44 @@ class Panel(QMainWindow):
         return sorted((job for job in self.jobs if job['status'] == '待處理'),
                       key=lambda job: max(0, job['total'] - job['done']), reverse=True)
 
+    def warm_lane_tail_capacity(self, lane_books):
+        """Return spare book slots on active dynamic lanes nearly done with their current book."""
+        if not lane_books or self.concurrent.value() <= 1:
+            return 0
+        seen = set()
+        capacity = 0
+        for job in self.jobs:
+            lane = job.get('lane')
+            if not lane or job['process'] is None or id(lane) in seen:
+                continue
+            seen.add(id(lane))
+            leader = lane[0]
+            if not leader.get('dynamic_lane') or leader.get('exit_seen') or leader.get('cleanup') is not None:
+                continue
+            spare = lane_books - len(lane)
+            if spare <= 0:
+                continue
+            current = next((m for m in lane if m.get('lane_event') is None), None)
+            if current is None:
+                continue
+            if max(0, current['total'] - current['done']) <= LANE_TAIL_WARM_PAGES:
+                capacity += spare
+        return capacity
+
     def schedule(self):
         if self.lifecycle != Lifecycle.RUNNING:
             return
         active = len({id(j['process']) for j in self.jobs if j['process'] is not None})
         lane_books = self.advanced.get('lane_books', 0)
-        for job in self.pending_jobs():
+        pending_list = self.pending_jobs()
+        for idx, job in enumerate(pending_list):
             if active >= self.concurrent.value():
                 break
             if job['status'] != '待處理':
                 continue
+            if (active > 0 and getattr(self, 'lanes_launched', 0) >= self.concurrent.value()
+                    and (len(pending_list) - idx) <= self.warm_lane_tail_capacity(lane_books)):
+                break
             # Persistent lane: one process translates several books in order (models load once).
             group = [job]
             dynamic_lane = bool(lane_books and self.concurrent.value() > 1)
@@ -1350,6 +1380,7 @@ class Panel(QMainWindow):
             if self.follow:
                 self.table.scrollToItem(self.table.item(self.jobs.index(job), 0))
             active += 1
+            self.lanes_launched = getattr(self, 'lanes_launched', 0) + 1
         if not any(j['process'] is not None or j['status'] == '待處理' for j in self.jobs):
             self.complete_batch()
         self.sync_ui()
