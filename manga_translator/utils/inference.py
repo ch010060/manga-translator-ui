@@ -5,6 +5,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 from abc import ABC, abstractmethod
 from functools import cached_property
 
@@ -50,6 +51,11 @@ class InfererModule(ABC):
 
 #     async def dispatch(self):
 #         ...
+
+
+# Process-wide lock shared by GPU/offline model wrappers and singleton caches so
+# multi-slot book lanes load models once and never stack concurrent CUDA peaks.
+SHARED_MODEL_LOCK = threading.RLock()
 
 
 class ModelVerificationException(Exception):
@@ -387,37 +393,49 @@ class ModelWrapper(ABC):
         '''
         Loads models into memory. Has to be called before `forward`.
         '''
-        if not self.is_downloaded():
-            await self.download()
-        if not self.is_loaded():
-            await self._load(device=device, **kwargs)
-            self._loaded = True
-            print(f'[model-load] {type(self).__name__} device={device}', flush=True)
+        with SHARED_MODEL_LOCK:
+            if not self.is_downloaded():
+                await self.download()
+            if not self.is_loaded():
+                await self._load(device=device, **kwargs)
+                self._loaded = True
+                print(f'[model-load] {type(self).__name__} device={device}', flush=True)
 
     async def unload(self):
-        if self.is_loaded():
-            await self._unload()
-            self._loaded = False
-            # 统一卸载后内存清理，确保检测/修复等模型直接卸载时也回收显存。
-            try:
-                import gc
-                gc.collect()
-                import torch
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    if hasattr(torch.cuda, 'ipc_collect'):
-                        torch.cuda.ipc_collect()
-            except Exception:
-                pass
+        with SHARED_MODEL_LOCK:
+            if self.is_loaded():
+                await self._unload()
+                self._loaded = False
+                # 统一卸载后内存清理，确保检测/修复等模型直接卸载时也回收显存。
+                try:
+                    import gc
+                    gc.collect()
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                        if hasattr(torch.cuda, 'ipc_collect'):
+                            torch.cuda.ipc_collect()
+                except Exception:
+                    pass
+
+    def _get_infer_lock(self) -> threading.RLock:
+        lock = getattr(self, '_infer_lock', None)
+        if lock is None:
+            with SHARED_MODEL_LOCK:
+                lock = getattr(self, '_infer_lock', None)
+                if lock is None:
+                    lock = threading.RLock()
+                    self._infer_lock = lock
+        return lock
 
     async def infer(self, *args, **kwargs):
         '''
         Makes a forward pass through the network.
         '''
-        if not self.is_loaded():
-            raise Exception(f'{self._key}: Tried to forward pass without having loaded the model.')
-        
-        return await self._infer(*args, **kwargs)
+        with self._get_infer_lock():
+            if not self.is_loaded():
+                raise Exception(f'{self._key}: Tried to forward pass without having loaded the model.')
+            return await self._infer(*args, **kwargs)
 
     @abstractmethod
     async def _load(self, device: str, *args, **kwargs):

@@ -19,7 +19,7 @@ from .generic import (
     det_rearrange_patch_spans,
     open_pil_image,
 )
-from .inference import ModelWrapper
+from .inference import ModelWrapper, SHARED_MODEL_LOCK
 from .log import get_logger
 
 ImageInput = Union[str, Path, np.ndarray]
@@ -714,14 +714,17 @@ class MangaLensBubbleDetector(ModelWrapper):
 
 _default_detector: Optional[MangaLensBubbleDetector] = None
 _mangalens_result_cache: Dict[Tuple[Any, ...], BubbleDetectionResult] = {}
-_MANGALENS_RESULT_CACHE_MAX = 8
+_mangalens_cache_lock = threading.Lock()
+_mangalens_infer_lock = threading.RLock()
+_MANGALENS_RESULT_CACHE_MAX = 16
 
 
 def get_mangalens_detector(model_path: Optional[Union[str, Path]] = None) -> MangaLensBubbleDetector:
     global _default_detector
-    if _default_detector is None:
-        _default_detector = MangaLensBubbleDetector(model_path=model_path)
-    return _default_detector
+    with SHARED_MODEL_LOCK:
+        if _default_detector is None:
+            _default_detector = MangaLensBubbleDetector(model_path=model_path)
+        return _default_detector
 
 
 def _normalize_cache_classes(classes: Any) -> Optional[Tuple[int, ...]]:
@@ -770,11 +773,12 @@ def _make_mangalens_cache_key(
 
 
 def _put_cache(key: Tuple[Any, ...], value: BubbleDetectionResult):
-    _mangalens_result_cache[key] = value
-    # Keep cache bounded and simple.
-    while len(_mangalens_result_cache) > _MANGALENS_RESULT_CACHE_MAX:
-        oldest_key = next(iter(_mangalens_result_cache))
-        _mangalens_result_cache.pop(oldest_key, None)
+    with _mangalens_cache_lock:
+        _mangalens_result_cache[key] = value
+        # Keep cache bounded and simple.
+        while len(_mangalens_result_cache) > _MANGALENS_RESULT_CACHE_MAX:
+            oldest_key = next(iter(_mangalens_result_cache))
+            _mangalens_result_cache.pop(oldest_key, None)
 
 
 def build_bubble_mask_from_mangalens_result(
@@ -840,12 +844,14 @@ def detect_bubbles_with_mangalens(
     use_cache = not bool(kwargs.get("return_annotated", False))
     cache_key = _make_mangalens_cache_key(image, model_path, kwargs) if use_cache else None
     if use_cache and cache_key is not None:
-        cached = _mangalens_result_cache.get(cache_key)
+        with _mangalens_cache_lock:
+            cached = _mangalens_result_cache.get(cache_key)
         if cached is not None:
             return cached
 
     detector = get_mangalens_detector(model_path=model_path)
-    result = detector.detect(image, **kwargs)
+    with _mangalens_infer_lock:
+        result = detector.detect(image, **kwargs)
     if use_cache and cache_key is not None:
         _put_cache(cache_key, result)
     return result
@@ -857,4 +863,5 @@ def get_cached_bubbles_with_mangalens(
     **kwargs,
 ) -> Optional[BubbleDetectionResult]:
     cache_key = _make_mangalens_cache_key(image, model_path, kwargs)
-    return _mangalens_result_cache.get(cache_key)
+    with _mangalens_cache_lock:
+        return _mangalens_result_cache.get(cache_key)

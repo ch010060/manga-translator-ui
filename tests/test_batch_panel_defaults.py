@@ -1,4 +1,4 @@
-"""Batch Console GUI defaults (3 / 1 / 8) vs headless CLI defaults (5 / 4 / 0).
+"""Batch Console GUI defaults (3 / 1 / 12 / auto slots) vs headless CLI defaults (5 / 4 / 0).
 
 Run: python -m unittest tests/test_batch_panel_defaults.py -v
 """
@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
 import batch_panel as panel
 
-APPROVED = {'concurrency': 3, 'batch_size': 1, 'lane_books': 8, 'intra_book_concurrent': True,
-            'max_image_height': 3000}
+APPROVED = {'concurrency': 3, 'batch_size': 1, 'lane_books': 12, 'lane_slots': 0,
+            'intra_book_concurrent': True, 'max_image_height': 3000}
 UNCHANGED = {'memory_percent': 95, 'memory_limit': 0, 'batch_per_restart': 0,
              'force': False, 'stall_timeout': 600}
 
@@ -73,18 +73,23 @@ class GuiDefaultTests(unittest.TestCase):
                 self.assertNotIn('--max-image-height', command)
 
     def test_dialog_shows_and_reset_restores_approved_defaults(self):
-        self.in_dialog(lambda d: self.assertEqual(d.findChild(QSpinBox, 'lane_books').value(), 8))
+        def check_initial(dialog):
+            self.assertEqual(dialog.findChild(QSpinBox, 'lane_books').value(), 12)
+            self.assertEqual(dialog.findChild(QSpinBox, 'lane_slots').value(), 0)
+        self.in_dialog(check_initial)
         # change everything, then reset from the dialog
         self.window.concurrent.setValue(5)
         self.window.batch_size.setValue(4)
         self.window.advanced['lane_books'] = 0
+        self.window.advanced['lane_slots'] = 2
         self.window.advanced['intra_book_concurrent'] = False
 
         def reset(dialog):
             button = dialog.findChild(QPushButton, 'reset_batch_defaults')
             self.assertIn('GUI', button.text())
             button.click()
-            self.assertEqual(dialog.findChild(QSpinBox, 'lane_books').value(), 8)
+            self.assertEqual(dialog.findChild(QSpinBox, 'lane_books').value(), 12)
+            self.assertEqual(dialog.findChild(QSpinBox, 'lane_slots').value(), 0)
             self.assertTrue(dialog.findChild(QCheckBox, 'intra_book_concurrent').isChecked())
         self.in_dialog(reset)
         snapshot = self.window.batch_settings_snapshot()
