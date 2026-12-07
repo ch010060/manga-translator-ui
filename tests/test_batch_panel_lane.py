@@ -331,7 +331,7 @@ class Cases(LaneTests):
         for name in 'abcde':
             self.book(name)
         self.window.advanced['lane_books'] = self.window.defaults['lane_books']  # harness pins 0; use GUI default
-        self.assertEqual(self.window.advanced['lane_books'], 4)
+        self.assertEqual(self.window.advanced['lane_books'], 8)
         self.launch()
         self.settled()
         jobs = {j['book'].name: j for j in self.window.jobs}
@@ -347,6 +347,32 @@ class Cases(LaneTests):
         self.assertEqual(sorted(l['books'] for l in self.launches()), [['a'], ['b']])
         self.assertFalse(any(l['lane'] for l in self.launches()))
         self.assertTrue(all(l['subprocess'] for l in self.launches()))  # legacy flags untouched
+
+    def test_tail_coldstart_guard_reuses_warm_lane_for_short_tail(self):
+        # 4 short books with concurrency=2, lane_books=2 and slow_a:
+        # Lane 2 finishes 2 books and exits while Lane 1 (still on 2-page book a) has 1 spare slot.
+        # Guard should let warm Lane 1 absorb the final book instead of spawning a 3rd cold process.
+        jobs = self.start(['a', 'b', 'c', 'd'], lane_books=2, concurrency=2, mode='slow_a')
+        self.settled()
+        self.assertEqual({n: j['status'] for n, j in jobs.items()}, dict.fromkeys('abcd', '已完成'))
+        self.assertEqual(sorted(b for l in self.launches() for b in l['books']), list('abcd'))
+        self.assertEqual(len(self.launches()), 2)
+
+    def test_warm_lane_tail_capacity_skips_long_running_books(self):
+        from types import SimpleNamespace
+        proc = object()
+        short_leader = dict(process=proc, dynamic_lane=True, exit_seen=False, cleanup=None,
+                            lane_event=None, total=3, done=0)
+        short_leader['lane'] = [short_leader]
+        long_leader = dict(process=object(), dynamic_lane=True, exit_seen=False, cleanup=None,
+                           lane_event=None, total=20, done=0)
+        long_leader['lane'] = [long_leader]
+        fake = SimpleNamespace(jobs=[short_leader, long_leader], concurrent=SimpleNamespace(value=lambda: 3))
+        # lane_books=4 -> short_leader has 3 spare slots; long_leader (>4 remaining pages) contributes 0.
+        self.assertEqual(panel.Panel.warm_lane_tail_capacity(fake, 4), 3)
+        short_leader['total'] = 10
+        short_leader['done'] = 0
+        self.assertEqual(panel.Panel.warm_lane_tail_capacity(fake, 4), 0)
 
 
 del LaneTests  # only run Cases
