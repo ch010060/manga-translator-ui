@@ -5,19 +5,36 @@ import py3langid as langid
 from ..config import Config, Translator, TranslatorChain, TranslatorConfig
 from ..utils import Context
 from .common import *
-from .gemini import GeminiTranslator
-from .gemini_hq import GeminiHighQualityTranslator
 from .none import NoneTranslator
-from .openai import OpenAITranslator
-from .openai_hq import OpenAIHighQualityTranslator
 from .original import OriginalTranslator
 from .sakura import SakuraTranslator
 
+
+def _get_openai_translator_class():
+    from .openai import OpenAITranslator
+    return OpenAITranslator
+
+
+def _get_openai_hq_translator_class():
+    from .openai_hq import OpenAIHighQualityTranslator
+    return OpenAIHighQualityTranslator
+
+
+def _get_gemini_translator_class():
+    from .gemini import GeminiTranslator
+    return GeminiTranslator
+
+
+def _get_gemini_hq_translator_class():
+    from .gemini_hq import GeminiHighQualityTranslator
+    return GeminiHighQualityTranslator
+
+
 GPT_TRANSLATORS = {
-    Translator.openai: OpenAITranslator,
-    Translator.openai_hq: OpenAIHighQualityTranslator,
-    Translator.gemini: GeminiTranslator,
-    Translator.gemini_hq: GeminiHighQualityTranslator,
+    Translator.openai: _get_openai_translator_class,
+    Translator.openai_hq: _get_openai_hq_translator_class,
+    Translator.gemini: _get_gemini_translator_class,
+    Translator.gemini_hq: _get_gemini_hq_translator_class,
 }
 
 TRANSLATORS = {
@@ -34,12 +51,14 @@ NON_CACHED_TRANSLATORS = {
 def get_translator(key: Translator, *args, **kwargs) -> CommonTranslator:
     if key not in TRANSLATORS:
         raise ValueError(f'Could not find translator for: "{key}". Choose from the following: %s' % ','.join(TRANSLATORS))
+    translator_cls = TRANSLATORS[key]
+    if not isinstance(translator_cls, type):
+        translator_cls = translator_cls()
     if key in NON_CACHED_TRANSLATORS:
-        return TRANSLATORS[key](*args, **kwargs)
+        return translator_cls(*args, **kwargs)
     # Stateless translators can be safely reused.
     if key not in translator_cache:
-        translator = TRANSLATORS[key]
-        translator_cache[key] = translator(*args, **kwargs)
+        translator_cache[key] = translator_cls(*args, **kwargs)
     return translator_cache[key]
 
 async def prepare(chain: TranslatorChain):

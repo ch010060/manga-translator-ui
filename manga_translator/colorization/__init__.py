@@ -2,13 +2,27 @@ from PIL import Image
 
 from ..config import Colorizer
 from .common import CommonColorizer, OfflineColorizer
-from .manga_colorization_v2 import MangaColorizationV2
-from .model_api_colorizer import GeminiColorizer, OpenAIColorizer
+
+
+def _get_mc2_class():
+    from .manga_colorization_v2 import MangaColorizationV2
+    return MangaColorizationV2
+
+
+def _get_openai_colorizer_class():
+    from .model_api_colorizer import OpenAIColorizer
+    return OpenAIColorizer
+
+
+def _get_gemini_colorizer_class():
+    from .model_api_colorizer import GeminiColorizer
+    return GeminiColorizer
+
 
 COLORIZERS = {
-    Colorizer.mc2: MangaColorizationV2,
-    Colorizer.openai_colorizer: OpenAIColorizer,
-    Colorizer.gemini_colorizer: GeminiColorizer,
+    Colorizer.mc2: _get_mc2_class,
+    Colorizer.openai_colorizer: _get_openai_colorizer_class,
+    Colorizer.gemini_colorizer: _get_gemini_colorizer_class,
 }
 colorizer_cache = {}
 NON_CACHED_COLORIZERS = {
@@ -19,11 +33,13 @@ NON_CACHED_COLORIZERS = {
 def get_colorizer(key: Colorizer, *args, **kwargs) -> CommonColorizer:
     if key not in COLORIZERS:
         raise ValueError(f'Could not find colorizer for: "{key}". Choose from the following: %s' % ','.join(COLORIZERS))
+    cls = COLORIZERS[key]
+    if not isinstance(cls, type):
+        cls = cls()
     if key in NON_CACHED_COLORIZERS:
-        return COLORIZERS[key](*args, **kwargs)
+        return cls(*args, **kwargs)
     if not colorizer_cache.get(key):
-        upscaler = COLORIZERS[key]
-        colorizer_cache[key] = upscaler(*args, **kwargs)
+        colorizer_cache[key] = cls(*args, **kwargs)
     return colorizer_cache[key]
 
 async def prepare(key: Colorizer):

@@ -5,35 +5,44 @@ import numpy as np
 
 from ..config import Inpainter, InpainterConfig
 from .common import CommonInpainter, OfflineInpainter
-from .inpainting_aot import AotInpainter
 from .inpainting_lama_mpe import LamaLargeInpainter, LamaMPEInpainter
 from .none import NoneInpainter
 from .original import OriginalInpainter
 
-_SD_IMPORT_ERROR = None
-try:
-    from .inpainting_sd import StableDiffusionInpainter
-except Exception as e:
-    _SD_IMPORT_ERROR = e
 
-    class StableDiffusionInpainter(OfflineInpainter):
-        async def _load(self, device: str):
-            raise RuntimeError(
-                "Stable Diffusion inpainter is unavailable because optional dependencies are missing. "
-                f"Original import error: {_SD_IMPORT_ERROR!r}"
-            )
+def _get_aot_inpainter_class():
+    from .inpainting_aot import AotInpainter
+    return AotInpainter
 
-        async def _infer(self, image: np.ndarray, mask: np.ndarray, inpainting_size: int = 1024, verbose: bool = False) -> np.ndarray:
-            raise RuntimeError(
-                "Stable Diffusion inpainter is unavailable because optional dependencies are missing. "
-                f"Original import error: {_SD_IMPORT_ERROR!r}"
-            )
+
+def _get_sd_inpainter_class():
+    try:
+        from .inpainting_sd import StableDiffusionInpainter
+        return StableDiffusionInpainter
+    except Exception as exc:
+        err = exc
+
+        class _UnavailableStableDiffusionInpainter(OfflineInpainter):
+            async def _load(self, device: str):
+                raise RuntimeError(
+                    "Stable Diffusion inpainter is unavailable because optional dependencies are missing. "
+                    f"Original import error: {err!r}"
+                )
+
+            async def _infer(self, image: np.ndarray, mask: np.ndarray, inpainting_size: int = 1024, verbose: bool = False) -> np.ndarray:
+                raise RuntimeError(
+                    "Stable Diffusion inpainter is unavailable because optional dependencies are missing. "
+                    f"Original import error: {err!r}"
+                )
+
+        return _UnavailableStableDiffusionInpainter
+
 
 INPAINTERS = {
-    Inpainter.default: AotInpainter,
+    Inpainter.default: _get_aot_inpainter_class,
     Inpainter.lama_large: LamaLargeInpainter,
     Inpainter.lama_mpe: LamaMPEInpainter,
-    Inpainter.sd: StableDiffusionInpainter,
+    Inpainter.sd: _get_sd_inpainter_class,
     Inpainter.none: NoneInpainter,
     Inpainter.original: OriginalInpainter,
 }
@@ -45,6 +54,8 @@ def get_inpainter(key: Inpainter, *args, **kwargs) -> CommonInpainter:
         raise ValueError(f'Could not find inpainter for: "{key}". Choose from the following: %s' % ','.join(INPAINTERS))
     if not inpainter_cache.get(key):
         inpainter = INPAINTERS[key]
+        if not isinstance(inpainter, type):
+            inpainter = inpainter()
         inpainter_cache[key] = inpainter(*args, **kwargs)
     return inpainter_cache[key]
 

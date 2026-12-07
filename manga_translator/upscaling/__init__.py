@@ -4,18 +4,39 @@ from PIL import Image
 
 from ..config import Upscaler
 from .common import CommonUpscaler, OfflineUpscaler
-from .esrgan import ESRGANUpscaler
-from .esrgan_pytorch import ESRGANUpscalerPytorch
-from .mangajanai import MangaJaNaiUpscaler
-from .realcugan import RealCUGANUpscaler
-from .waifu2x import Waifu2xUpscaler
+
+
+def _get_waifu2x_class():
+    from .waifu2x import Waifu2xUpscaler
+    return Waifu2xUpscaler
+
+
+def _get_esrgan_class():
+    from .esrgan import ESRGANUpscaler
+    return ESRGANUpscaler
+
+
+def _get_esrgan_pytorch_class():
+    from .esrgan_pytorch import ESRGANUpscalerPytorch
+    return ESRGANUpscalerPytorch
+
+
+def _get_realcugan_class():
+    from .realcugan import RealCUGANUpscaler
+    return RealCUGANUpscaler
+
+
+def _get_mangajanai_class():
+    from .mangajanai import MangaJaNaiUpscaler
+    return MangaJaNaiUpscaler
+
 
 UPSCALERS = {
-    Upscaler.waifu2x: Waifu2xUpscaler,
-    Upscaler.esrgan: ESRGANUpscaler,
-    Upscaler.upscler4xultrasharp: ESRGANUpscalerPytorch,
-    Upscaler.realcugan: RealCUGANUpscaler,
-    Upscaler.mangajanai: MangaJaNaiUpscaler,
+    Upscaler.waifu2x: _get_waifu2x_class,
+    Upscaler.esrgan: _get_esrgan_class,
+    Upscaler.upscler4xultrasharp: _get_esrgan_pytorch_class,
+    Upscaler.realcugan: _get_realcugan_class,
+    Upscaler.mangajanai: _get_mangajanai_class,
 }
 upscaler_cache = {}
 
@@ -35,6 +56,8 @@ def get_upscaler(key: Upscaler, *args, **kwargs) -> CommonUpscaler:
     
     if cache_key not in upscaler_cache:
         upscaler = UPSCALERS[key]
+        if not isinstance(upscaler, type):
+            upscaler = upscaler()
         upscaler_cache[cache_key] = upscaler(*args, **kwargs)
     return upscaler_cache[cache_key]
 

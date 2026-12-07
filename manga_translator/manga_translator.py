@@ -11,7 +11,6 @@ from typing import Any, List, Optional
 
 import cv2
 import langcodes
-import matplotlib
 import numpy as np
 import py3langid as langid
 import regex as re
@@ -37,9 +36,6 @@ from .utils import (
 )
 from .utils.onnx_runtime import set_onnx_gpu_disabled
 from .utils.text_filter import ensure_filter_list_exists, match_filter
-
-matplotlib.use('Agg')  # 使用非GUI后端
-from matplotlib import cm
 
 from .colorization import dispatch as dispatch_colorization
 from .colorization import prepare as prepare_colorization
@@ -1927,6 +1923,36 @@ class MangaTranslator:
         
         logger.info(f"模型 {tool}/{model} 已卸载，内存已清理")
 
+    _PAGE_GC_INTERVAL = 4
+    _PAGE_GC_RSS_DELTA_BYTES = 256 * 1024 * 1024
+
+    def _current_process_rss(self) -> Optional[int]:
+        try:
+            import psutil
+            proc = getattr(self, '_psutil_proc', None)
+            if proc is None:
+                proc = psutil.Process()
+                self._psutil_proc = proc
+            return int(proc.memory_info().rss)
+        except Exception:
+            return None
+
+    def _should_run_page_gc(self) -> bool:
+        """Bounded per-page GC trigger: run every N pages or when RSS rises above watermark."""
+        pages = getattr(self, '_pages_since_gc', 0) + 1
+        self._pages_since_gc = pages
+        rss = self._current_process_rss()
+        baseline = getattr(self, '_rss_after_gc', None)
+        if baseline is None and rss is not None:
+            self._rss_after_gc = rss
+            baseline = rss
+        rss_pressure = (
+            rss is not None
+            and baseline is not None
+            and (rss - baseline) >= self._PAGE_GC_RSS_DELTA_BYTES
+        )
+        return pages >= self._PAGE_GC_INTERVAL or rss_pressure
+
     def _cleanup_gpu_memory(self, aggressive: bool = False, gc_collect: bool = True):
         """清理 GPU 显存的辅助方法。
 
@@ -1939,6 +1965,10 @@ class MangaTranslator:
         if gc_collect:
             import gc
             gc.collect()
+            self._pages_since_gc = 0
+            rss = self._current_process_rss()
+            if rss is not None:
+                self._rss_after_gc = rss
 
         # 仅在 CUDA 设备下执行显存清理；MPS 目前无等价 empty_cache。
         device_str = str(getattr(self, 'device', ''))
@@ -2174,8 +2204,9 @@ class MangaTranslator:
             translated_contexts.clear()
         
         # 4. 强制垃圾回收和GPU显存清理
-        # 批次边界执行激进显存回收，避免长批处理中显存持续增长。
-        self._cleanup_gpu_memory(aggressive=True)
+        # 批次边界执行激进 CUDA 缓存回收；全量 Python GC 按页数间隔或 RSS 水位自适应触发，
+        # 书尾 end_book() 与异常/卸载路径仍无条件执行全量 GC。
+        self._cleanup_gpu_memory(aggressive=True, gc_collect=self._should_run_page_gc())
         
         # 5. Windows 特定：强制释放物理内存
         try:
@@ -3138,6 +3169,10 @@ class MangaTranslator:
             mask_normalized = np.clip((mask_normalized - vmin) / (vmax - vmin), 0, 1)
         
         # 应用颜色映射（使用jet colormap）
+        import matplotlib
+        matplotlib.use('Agg')  # 使用非GUI后端
+        from matplotlib import cm
+
         colormap = cm.get_cmap('jet')
         colored_mask = colormap(mask_normalized)
         

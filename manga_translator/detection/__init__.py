@@ -6,20 +6,31 @@ import numpy as np
 from ..config import Detector
 from ..utils import Quadrilateral
 from .common import CommonDetector, OfflineDetector
-from .craft import CRAFTDetector
-from .ctd import ComicTextDetector
-from .dbnet_convnext import DBConvNextDetector
 from .default import DefaultDetector
-
-# from .paddle_rust import PaddleDetector  # 已移除
 from .none import NoneDetector
 from .yolo_obb import YOLOOBBDetector
 
+
+def _get_craft_detector_class():
+    from .craft import CRAFTDetector
+    return CRAFTDetector
+
+
+def _get_ctd_detector_class():
+    from .ctd import ComicTextDetector
+    return ComicTextDetector
+
+
+def _get_dbconvnext_detector_class():
+    from .dbnet_convnext import DBConvNextDetector
+    return DBConvNextDetector
+
+
 DETECTORS = {
     Detector.default: DefaultDetector,
-    Detector.dbconvnext: DBConvNextDetector,
-    Detector.ctd: ComicTextDetector,
-    Detector.craft: CRAFTDetector,
+    Detector.dbconvnext: _get_dbconvnext_detector_class,
+    Detector.ctd: _get_ctd_detector_class,
+    Detector.craft: _get_craft_detector_class,
     # Detector.paddle: PaddleDetector,  # 已移除
     Detector.none: NoneDetector,
 }
@@ -30,6 +41,8 @@ def get_detector(key: Detector, *args, **kwargs) -> CommonDetector:
         raise ValueError(f'Could not find detector for: "{key}". Choose from the following: %s' % ','.join(DETECTORS))
     if not detector_cache.get(key):
         detector = DETECTORS[key]
+        if not isinstance(detector, type):
+            detector = detector()
         detector_cache[key] = detector(*args, **kwargs)
     return detector_cache[key]
 
