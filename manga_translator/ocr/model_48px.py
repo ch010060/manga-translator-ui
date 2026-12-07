@@ -150,18 +150,19 @@ class Model48pxOCR(OfflineOCR):
                     # 使用高压缩保存
                     compression_params = [cv2.IMWRITE_PNG_COMPRESSION, 9]
                     imwrite_unicode(os.path.join(ocr_result_dir, f'{ix-N+i}.png'), img_data, self.logger, compression_params)
-            image_tensor = (torch.from_numpy(region).float() - 127.5) / 127.5
-            image_tensor = einops.rearrange(image_tensor, 'N H W C -> N C H W')
+            image_tensor = torch.from_numpy(region)
             if self.use_gpu:
                 image_tensor = image_tensor.to(self.device)
-            with torch.no_grad():
+            image_tensor = image_tensor.permute(0, 3, 1, 2).float().sub_(127.5).div_(127.5).contiguous()
+            with torch.inference_mode():
                 # Contiguous NCHW is faster for variable OCR crop batches on CUDA.
-                ret = self.model.infer_beam_batch_tensor(image_tensor.contiguous(), valid_widths, beams_k=5, max_seq_length=255)
+                ret = self.model.infer_beam_batch_tensor(image_tensor, valid_widths, beams_k=5, max_seq_length=255)
             for i, (pred_chars_index, prob, fg_pred, bg_pred, fg_ind_pred, bg_ind_pred) in enumerate(ret):
+                char_ids = pred_chars_index.tolist()
                 if prob < threshold:
                     # Decode text first to log it
                     seq = []
-                    for chid in pred_chars_index:
+                    for chid in char_ids:
                         ch = self.model.dictionary[chid]
                         if ch == '<S>':
                             continue
@@ -188,8 +189,11 @@ class Model48pxOCR(OfflineOCR):
                         cur_region.update_font_colors(np.array([0, 0, 0]), np.array([255, 255, 255]))
                     out_regions.append(cur_region)
                     continue
-                has_fg = (fg_ind_pred[:, 1] > fg_ind_pred[:, 0])
-                has_bg = (bg_ind_pred[:, 1] > bg_ind_pred[:, 0])
+                # Move tiny per-character predictions to CPU once instead of syncing per character.
+                has_fg = (fg_ind_pred[:, 1] > fg_ind_pred[:, 0]).tolist()
+                has_bg = (bg_ind_pred[:, 1] > bg_ind_pred[:, 0]).tolist()
+                fg_vals = (fg_pred * 255).to(torch.int32).tolist()
+                bg_vals = (bg_pred * 255).to(torch.int32).tolist()
                 seq = []
                 fr = AvgMeter()
                 fg = AvgMeter()
@@ -197,7 +201,7 @@ class Model48pxOCR(OfflineOCR):
                 br = AvgMeter()
                 bg = AvgMeter()
                 bb = AvgMeter()
-                for chid, c_fg, c_bg, h_fg, h_bg in zip(pred_chars_index, fg_pred, bg_pred, has_fg, has_bg) :
+                for chid, c_fg, c_bg, h_fg, h_bg in zip(char_ids, fg_vals, bg_vals, has_fg, has_bg):
                     ch = self.model.dictionary[chid]
                     if ch == '<S>':
                         continue
@@ -206,18 +210,18 @@ class Model48pxOCR(OfflineOCR):
                     if ch == '<SP>':
                         ch = ' '
                     seq.append(ch)
-                    if h_fg.item() :
-                        fr(int(c_fg[0] * 255))
-                        fg(int(c_fg[1] * 255))
-                        fb(int(c_fg[2] * 255))
-                    if h_bg.item() :
-                        br(int(c_bg[0] * 255))
-                        bg(int(c_bg[1] * 255))
-                        bb(int(c_bg[2] * 255))
-                    else :
-                        br(int(c_fg[0] * 255))
-                        bg(int(c_fg[1] * 255))
-                        bb(int(c_fg[2] * 255))
+                    if h_fg:
+                        fr(c_fg[0])
+                        fg(c_fg[1])
+                        fb(c_fg[2])
+                    if h_bg:
+                        br(c_bg[0])
+                        bg(c_bg[1])
+                        bb(c_bg[2])
+                    else:
+                        br(c_fg[0])
+                        bg(c_fg[1])
+                        bb(c_fg[2])
                 txt = ''.join(seq)
                 fr = min(max(int(fr()), 0), 255)
                 fg = min(max(int(fg()), 0), 255)
@@ -627,9 +631,8 @@ class OCR(nn.Module):
         tgt = embd  # N, 1, E for the last token embedding
 
         for l, layer in enumerate(self.decoders):
-            combined_activations = cached_activations[:, l, :step, :]  # N, T, E
-            combined_activations = torch.cat([combined_activations, tgt], dim=1)  # N, T+1, E
             cached_activations[:, l, step, :] = tgt.squeeze(1)
+            combined_activations = cached_activations[:, l, :step + 1, :]  # N, T+1, E zero-copy view
 
             # Update cache and perform self attention
             tgt = tgt + layer.self_attn(layer.norm1(tgt), layer.norm1(combined_activations), layer.norm1(combined_activations), q_offset=step)[0]
@@ -768,7 +771,8 @@ class OCR(nn.Module):
         memory = self.encoders(memory, input_mask) # N, W, Dim
 
         out_idx = torch.full((N, 1), start_tok, dtype=torch.long, device=img.device)  # Shape [N, 1]
-        cached_activations = torch.zeros(N, len(self.decoders)+1, max_seq_length, 320, device=img.device)  # [N, L, S, E]
+        alloc_seq_len = min(max_seq_length, 64)
+        cached_activations = torch.zeros(N, len(self.decoders)+1, alloc_seq_len, 320, device=img.device)  # [N, L, S, E]
         log_probs = torch.zeros(N, 1, device=img.device)  # Shape [N, 1]        # N, E
         idx_embedded = self.embd(out_idx[:, -1:]) 
 
@@ -782,12 +786,18 @@ class OCR(nn.Module):
         memory = memory.repeat_interleave(beams_k, dim=0)
         input_mask = input_mask.repeat_interleave(beams_k, dim=0)
         cached_activations = cached_activations.repeat_interleave(beams_k, dim=0)
-        batch_index = torch.arange(N).repeat_interleave(beams_k, dim=0).to(img.device)
+        batch_index = torch.arange(N, device=img.device).repeat_interleave(beams_k, dim=0)
 
-        finished_hypos = defaultdict(list)
+        finished_hypos = {}
         N_remaining = N
 
         for step in range(1, max_seq_length):
+            if step >= alloc_seq_len:
+                new_len = min(max_seq_length, alloc_seq_len * 2)
+                expanded = torch.zeros(cached_activations.shape[0], cached_activations.shape[1], new_len, 320, device=img.device, dtype=cached_activations.dtype)
+                expanded[:, :, :alloc_seq_len, :] = cached_activations
+                cached_activations = expanded
+                alloc_seq_len = new_len
             idx_embedded = self.embd(out_idx[:, -1:])
             decoded, cached_activations = self.decoders(idx_embedded, cached_activations, memory, input_mask, step)
             pred_char_logprob = self.pred(self.pred1(decoded)).log_softmax(-1)  # Shape [N * k, dict_size]
@@ -816,36 +826,38 @@ class OCR(nn.Module):
             log_probs = batch_topk_log_probs.view(-1, 1)  # Reshape to [N * k, 1]
 
             # Check for finished sequences
-            finished = (out_idx[:, -1] == end_tok)  # Check if the last token is the end token
-            finished = finished.view(N_remaining, beams_k)  # Reshape to [N, k]
-            finished_counts = finished.sum(dim=1)  # Count the number of finished hypotheses per sample
-            finished_batch_indices = (finished_counts >= max_finished_hypos).nonzero(as_tuple=False).squeeze()
+            finished = (out_idx[:, -1] == end_tok).view(N_remaining, beams_k)
+            finished_counts = finished.sum(dim=1)
+            finished_batch_indices = (finished_counts >= max_finished_hypos).nonzero(as_tuple=False).reshape(-1)
 
             if finished_batch_indices.numel() == 0:
                 continue
 
-            if finished_batch_indices.dim() == 0:
-                finished_batch_indices = finished_batch_indices.unsqueeze(0)
-            
-            for idx in finished_batch_indices:
-                batch_log_probs = batch_topk_log_probs[idx]
-                best_beam_idx = batch_log_probs.argmax()
-                finished_hypos[batch_index[beams_k * idx].item()] = \
-                    out_idx[idx * beams_k + best_beam_idx], \
-                    torch.exp(batch_log_probs[best_beam_idx]).item(), \
-                    cached_activations[idx * beams_k + best_beam_idx] 
+            best_beams = batch_topk_log_probs[finished_batch_indices].argmax(dim=1)
+            best_probs = torch.exp(batch_topk_log_probs[finished_batch_indices, best_beams]).tolist()
+            orig_ids = batch_index[finished_batch_indices * beams_k].tolist()
+            fin_list = finished_batch_indices.tolist()
+            best_beam_list = best_beams.tolist()
+            for idx, b_beam, orig_id, prob_val in zip(fin_list, best_beam_list, orig_ids, best_probs):
+                flat = idx * beams_k + b_beam
+                finished_hypos[orig_id] = (
+                    out_idx[flat],
+                    prob_val,
+                    cached_activations[flat, -1, :step + 1, :],
+                )
 
-            remaining_indexs = []
-            finished_set = set(finished_batch_indices.tolist())  # one host sync instead of one per i
-            for i in range(N_remaining):
-                if i not in finished_set:
-                    for j in range(beams_k):
-                        remaining_indexs.append(i * beams_k + j)
+            finished_set = set(fin_list)
+            remaining_indexs = [
+                i * beams_k + j
+                for i in range(N_remaining)
+                if i not in finished_set
+                for j in range(beams_k)
+            ]
 
             if not remaining_indexs:
                 break
 
-            N_remaining = int(len(remaining_indexs) / beams_k)
+            N_remaining = len(remaining_indexs) // beams_k
             remaining_tensor = torch.tensor(remaining_indexs, device=img.device)
             
             out_idx = out_idx.index_select(0, remaining_tensor)
@@ -863,18 +875,25 @@ class OCR(nn.Module):
                     sample_indices = (batch_index == i).nonzero(as_tuple=True)[0]
                     if sample_indices.numel() > 0:
                         best_hypo_index = sample_indices[0] # Take the first one as fallback
-                        finished_hypos[i] = out_idx[best_hypo_index], torch.exp(log_probs[best_hypo_index]).item(), cached_activations[best_hypo_index]
+                        finished_hypos[i] = (
+                            out_idx[best_hypo_index],
+                            torch.exp(log_probs[best_hypo_index]).item(),
+                            cached_activations[best_hypo_index, -1, :out_idx.shape[1] - 1, :],
+                        )
                     else:
-                        # If no hypothesis is available at all (very unlikely, but for robustness)
-                        finished_hypos[i] = (torch.tensor([end_tok], device=img.device), 0.0, torch.zeros(cached_activations.shape[1:], device=img.device)) # Dummy hypo
+                        finished_hypos[i] = (
+                            torch.tensor([end_tok], device=img.device),
+                            0.0,
+                            torch.zeros((1, 320), device=img.device),
+                        )
 
         assert len(finished_hypos) == N
 
-        # Final output processing and color predictions
+        # Final output processing and color predictions (only over actual decoded tokens, not padded 255 slots)
         result = []
         for i in range(N):
-            final_idx, prob, decoded = finished_hypos[i] 
-            color_feats = self.color_pred1(decoded[-1].unsqueeze(0))
+            final_idx, prob, decoded_seq = finished_hypos[i]
+            color_feats = self.color_pred1(decoded_seq.unsqueeze(0))
             fg_pred, bg_pred, fg_ind_pred, bg_ind_pred = \
                 self.color_pred_fg(color_feats), \
                 self.color_pred_bg(color_feats), \

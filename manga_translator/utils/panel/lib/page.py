@@ -156,26 +156,18 @@ class Page:
 
 		min_dist = min(self.img_size) * self.small_panel_ratio
 
-		while self.segments is None or len(self.segments) > 500:
+		if dlines is None or dlines[0] is None:
 			self.segments = []
-
-			if dlines is None or dlines[0] is None:
-				break
-
-			# OpenCV 4.x returns (N,1,4), 5.x returns (N,4)
-			for dline in dlines[0].reshape(-1, 4):
-				x0 = int(round(dline[0]))
-				y0 = int(round(dline[1]))
-				x1 = int(round(dline[2]))
-				y1 = int(round(dline[3]))
-
-				a = x0 - x1
-				b = y0 - y1
-				dist = math.sqrt(a**2 + b**2)
-				if dist >= min_dist:
-					self.segments.append(Segment([x0, y0], [x1, y1]))
-
-			min_dist *= 1.1
+		else:
+			# OpenCV 4.x returns (N,1,4), 5.x returns (N,4); pre-round and compute distances once.
+			coords = np.rint(dlines[0].reshape(-1, 4)).astype(np.int64)
+			dists = np.hypot(coords[:, 0] - coords[:, 2], coords[:, 1] - coords[:, 3])
+			while True:
+				keep = coords[dists >= min_dist]
+				if len(keep) <= 500:
+					self.segments = [Segment((int(r[0]), int(r[1])), (int(r[2]), int(r[3]))) for r in keep]
+					break
+				min_dist *= 1.1
 
 		self.segments = Segment.union_all(self.segments)
 

@@ -3,120 +3,131 @@ import numpy as np
 
 
 class Segment:
+	__slots__ = (
+		'a', 'b', '_dx', '_dy', '_adx', '_ady', '_dist',
+		'_left', '_right', '_top', '_bottom', '_angle', '_angle_deg', '_key',
+	)
 
 	def __init__(self, a, b):
-		self.a = (int(a[0]), int(a[1]))
-		self.b = (int(b[0]), int(b[1]))
-
-		for dot in [self.a, self.b]:
-			if len(dot) != 2:
-				raise Exception(f"Creating a segment with more or less than two dots: Segment({a}, {b})")
-			if type(dot[0]) != int or type(dot[1]) != int:
-				raise Exception(f"Creating a segment with non-dots: Segment({a}, {b})")
+		if len(a) != 2 or len(b) != 2:
+			raise Exception(f"Creating a segment with more or less than two dots: Segment({a}, {b})")
+		ax, ay = int(a[0]), int(a[1])
+		bx, by = int(b[0]), int(b[1])
+		self.a = (ax, ay)
+		self.b = (bx, by)
+		dx = bx - ax
+		dy = by - ay
+		adx = -dx if dx < 0 else dx
+		ady = -dy if dy < 0 else dy
+		self._dx = dx
+		self._dy = dy
+		self._adx = adx
+		self._ady = ady
+		self._dist = math.hypot(dx, dy)
+		if ax <= bx:
+			self._left, self._right = ax, bx
+		else:
+			self._left, self._right = bx, ax
+		if ay <= by:
+			self._top, self._bottom = ay, by
+		else:
+			self._top, self._bottom = by, ay
+		ang = math.atan(ady / adx) if adx != 0 else math.pi / 2
+		self._angle = ang
+		self._angle_deg = math.degrees(ang)
+		self._key = (self.a, self.b) if self.a <= self.b else (self.b, self.a)
 
 	def __str__(self):
 		return f"({self.a}, {self.b})"
 
 	def __eq__(self, other):
-		return any([
-			self.a == other.a and self.b == other.b,
-			self.a == other.b and self.b == other.a,
-		])
+		return self._key == other._key
 
 	def dist(self):
-		return math.sqrt(self.dist_x()**2 + self.dist_y()**2)
+		return self._dist
 
 	def dist_x(self, keep_sign = False):
-		dist = self.b[0] - self.a[0]
-		return dist if keep_sign else abs(dist)
+		return self._dx if keep_sign else self._adx
 
 	def dist_y(self, keep_sign = False):
-		dist = self.b[1] - self.a[1]
-		return dist if keep_sign else abs(dist)
+		return self._dy if keep_sign else self._ady
 
 	def left(self):
-		return min(self.a[0], self.b[0])
+		return self._left
 
 	def top(self):
-		return min(self.a[1], self.b[1])
+		return self._top
 
 	def right(self):
-		return max(self.a[0], self.b[0])
+		return self._right
 
 	def bottom(self):
-		return max(self.a[1], self.b[1])
+		return self._bottom
 
 	def to_xyrb(self):
-		return [self.left(), self.top(), self.right(), self.bottom()]
+		return [self._left, self._top, self._right, self._bottom]
 
 	def center(self):
 		return (
-			int(self.left() + self.dist_x() / 2),
-			int(self.top() + self.dist_y() / 2),
+			int(self._left + self._adx / 2),
+			int(self._top + self._ady / 2),
 		)
 
 	def may_contain(self, dot):
-		return all([
-			dot[0] >= self.left(),
-			dot[0] <= self.right(),
-			dot[1] >= self.top(),
-			dot[1] <= self.bottom(),
-		])
+		x, y = dot[0], dot[1]
+		return self._left <= x <= self._right and self._top <= y <= self._bottom
 
 	def intersect(self, other):
 		# 添加保护性检查，避免除零和无效数据
 		try:
-			self_dist = self.dist()
-			other_dist = other.dist()
-			
+			self_dist = self._dist
+			other_dist = other._dist
+
 			# 如果任一线段长度为0，无法计算交集
 			if self_dist == 0 or other_dist == 0:
 				return None
-			
-			# 检查是否有无效值（NaN或Inf）
-			if not (math.isfinite(self_dist) and math.isfinite(other_dist)):
-				return None
-			
-			gutter = max(self_dist, other_dist) * 5 / 100
 
 			# angle too big ?
-			if not self.angle_ok_with(other):
+			angle = abs(self._angle_deg - other._angle_deg)
+			if not (angle < 10 or abs(angle - 180) < 10):
 				return None
 
-			# from here, segments are almost parallel
+			gutter = (self_dist if self_dist >= other_dist else other_dist) * 0.05
 
 			# segments are apart ?
-			if any(
-				[
-					self.right() < other.left() - gutter,  # self left from other
-					self.left() > other.right() + gutter,  # self right from other
-					self.bottom() < other.top() - gutter,  # self above other
-					self.top() > other.bottom() + gutter,  # self below other
-				]
+			if (
+				self._right < other._left - gutter
+				or self._left > other._right + gutter
+				or self._bottom < other._top - gutter
+				or self._top > other._bottom + gutter
 			):
 				return None
 
-			projected_c = self.projected_point(other.a)
-			dist_c_to_ab = Segment(other.a, projected_c).dist()
+			ax, ay = self.a
+			abx, aby = self._dx, self._dy
+			dot_ab_ab = abx * abx + aby * aby
+			if dot_ab_ab == 0:
+				return None
 
-			projected_d = self.projected_point(other.b)
-			dist_d_to_ab = Segment(other.b, projected_d).dist()
+			cx, cy = other.a
+			t = ((cx - ax) * abx + (cy - ay) * aby) / dot_ab_ab
+			pcx = round(ax + t * abx)
+			pcy = round(ay + t * aby)
+			dist_c_to_ab = math.hypot(pcx - cx, pcy - cy)
+
+			dx, dy = other.b
+			t = ((dx - ax) * abx + (dy - ay) * aby) / dot_ab_ab
+			pdx = round(ax + t * abx)
+			pdy = round(ay + t * aby)
+			dist_d_to_ab = math.hypot(pdx - dx, pdy - dy)
 
 			# segments are a bit too far from each other
-			if (dist_c_to_ab + dist_d_to_ab) / 2 > gutter:
+			if (dist_c_to_ab + dist_d_to_ab) * 0.5 > gutter:
 				return None
 
 			# segments overlap, or one contains the other
-			#  A----B
-			#     C----D
-			# or
-			#  A------------B
-			#      C----D
-			sorted_dots = sorted([self.a, self.b, other.a, other.b], key = sum)
-			middle_dots = sorted_dots[1:3]
-			b, c = middle_dots
-
-			return Segment(b, c)
+			sorted_dots = sorted((self.a, self.b, other.a, other.b), key = lambda p: p[0] + p[1])
+			return Segment(sorted_dots[1], sorted_dots[2])
 		except Exception as e:
 			# 捕获任何异常，避免崩溃
 			import logging
@@ -154,14 +165,14 @@ class Segment:
 			return None
 
 	def angle_with(self, other):
-		return math.degrees(abs(self.angle() - other.angle()))
+		return abs(self._angle_deg - other._angle_deg)
 
 	def angle_ok_with(self, other):
-		angle = self.angle_with(other)
+		angle = abs(self._angle_deg - other._angle_deg)
 		return angle < 10 or abs(angle - 180) < 10
 
 	def angle(self):
-		return math.atan(self.dist_y() / self.dist_x()) if self.dist_x() != 0 else math.pi / 2
+		return self._angle
 
 	def intersect_all(self, segments):
 		segments_match = []
@@ -202,24 +213,27 @@ class Segment:
 		while unioned_segments:
 			unioned_segments = False
 			dedup_segments = []
-			# set of order-insensitive endpoint keys: same membership semantics as __eq__, O(1) instead of O(n)
 			used = set()
-			key = lambda s: (min(s.a, s.b), max(s.a, s.b))
-			for i, s1 in enumerate(segments):
-				for s2 in segments[i + 1:]:
-					if key(s2) in used:
+			n = len(segments)
+			for i in range(n):
+				s1 = segments[i]
+				k1 = s1._key
+				for j in range(i + 1, n):
+					s2 = segments[j]
+					k2 = s2._key
+					if k2 in used:
 						continue
 
 					s3 = s1.union(s2)
 					if s3 is not None:
 						unioned_segments = True
-						dedup_segments += [s3]
-						used.add(key(s1))
-						used.add(key(s2))
+						dedup_segments.append(s3)
+						used.add(k1)
+						used.add(k2)
 						break
 
-				if key(s1) not in used:
-					dedup_segments += [s1]
+				if k1 not in used:
+					dedup_segments.append(s1)
 
 			segments = dedup_segments
 
@@ -227,36 +241,22 @@ class Segment:
 
 	def projected_point(self, p):
 		try:
-			a = np.array(self.a)
-			b = np.array(self.b)
-			p = np.array(p)
-			ap = p - a
-			ab = b - a
-			
-			# 检查线段长度是否为0
-			if ab[0] == 0 and ab[1] == 0:
-				return a
-			
-			# 计算点积
-			dot_ab_ab = np.dot(ab, ab)
-			
-			# 避免除零
+			abx, aby = self._dx, self._dy
+			dot_ab_ab = abx * abx + aby * aby
 			if dot_ab_ab == 0:
-				return a
-			
-			# 检查是否有无效值
-			if not np.isfinite(dot_ab_ab):
-				return a
-			
-			result = a + np.dot(ap, ab) / dot_ab_ab * ab
-			
-			# 检查结果是否有效
-			if not (np.isfinite(result[0]) and np.isfinite(result[1])):
-				return a
-			
-			return (round(result[0]), round(result[1]))
+				return self.a
+
+			if len(p) == 1:
+				p = p[0]
+			ax, ay = self.a
+			px, py = float(p[0]), float(p[1])
+			t = ((px - ax) * abx + (py - ay) * aby) / dot_ab_ab
+			rx = ax + t * abx
+			ry = ay + t * aby
+			if not (math.isfinite(rx) and math.isfinite(ry)):
+				return self.a
+			return (round(rx), round(ry))
 		except Exception as e:
-			# 出错时返回起点
 			import logging
 			logging.warning(f"Segment.projected_point error: {e}, self={self}, p={p}")
 			return self.a

@@ -1927,15 +1927,18 @@ class MangaTranslator:
         
         logger.info(f"模型 {tool}/{model} 已卸载，内存已清理")
 
-    def _cleanup_gpu_memory(self, aggressive: bool = False):
+    def _cleanup_gpu_memory(self, aggressive: bool = False, gc_collect: bool = True):
         """清理 GPU 显存的辅助方法。
 
         Args:
             aggressive: 是否执行激进清理（empty_cache/ipc_collect）。
                         批次边界与模型卸载后建议 True。
+            gc_collect: 是否触发 Python 全量 GC。同页中间阶段可置 False 以避免重复全图扫描，
+                        页尾/批次/书籍边界保持 True。
         """
-        import gc
-        gc.collect()
+        if gc_collect:
+            import gc
+            gc.collect()
 
         # 仅在 CUDA 设备下执行显存清理；MPS 目前无等价 empty_cache。
         device_str = str(getattr(self, 'device', ''))
@@ -2015,7 +2018,7 @@ class MangaTranslator:
                 cached.set_prev_context('')
         self._cleanup_gpu_memory(aggressive=True)
 
-    def _cleanup_context_memory(self, ctx, keep_result=True):
+    def _cleanup_context_memory(self, ctx, keep_result=True, gc_collect: bool = True):
         """
         清理单个上下文的中间数据（用于特殊模式）
         
@@ -2078,7 +2081,7 @@ class MangaTranslator:
             ctx.result = None
         
         # 强制垃圾回收和GPU显存清理
-        self._cleanup_gpu_memory()
+        self._cleanup_gpu_memory(gc_collect=gc_collect)
         logger.debug('[MEMORY] Context cleanup completed')
 
     
@@ -3020,8 +3023,9 @@ class MangaTranslator:
         )
         self._log_cuda_memory_snapshot("inpainting/before_cleanup")
 
-        # 修复前先执行一次激进显存清理，降低并发/长批次下的显存碎片与OOM概率。
-        self._cleanup_gpu_memory(aggressive=True)
+        # 修复前先清理 CUDA 缓存，降低并发/长批次下的显存碎片与OOM概率；
+        # 页内跳过重复全量 Python GC（留待页尾/批次/书籍边界统一回收）。
+        self._cleanup_gpu_memory(aggressive=True, gc_collect=False)
         self._log_cuda_memory_snapshot("inpainting/after_cleanup")
         snapshot = self._get_cuda_memory_snapshot()
         if snapshot is not None:
@@ -3092,17 +3096,13 @@ class MangaTranslator:
             else:
                 output = result
         
-        # ✅ 渲染完成后立即清理不再需要的图像数据
+        # ✅ 渲染完成后立即释放不再需要的 numpy 图像引用（由引用计数即时回收，页尾清理再统一触发 GC）
         if hasattr(ctx, 'img_rgb') and ctx.img_rgb is not None:
             del ctx.img_rgb
             ctx.img_rgb = None
         if hasattr(ctx, 'img_inpainted') and ctx.img_inpainted is not None:
             del ctx.img_inpainted
             ctx.img_inpainted = None
-        
-        # 强制垃圾回收，释放内存
-        import gc
-        gc.collect()
         
         return output
 
@@ -4014,13 +4014,9 @@ class MangaTranslator:
                         results.append(ctx)
                         await report_completed_image_progress()
 
-                        # ✅ 渲染完一张立即清理这张图片的中间数据（不等整个批次完成）
-                        self._cleanup_context_memory(ctx, keep_result=True)
-
-                        # 每渲染3张图片就强制垃圾回收一次
-                        if (idx + 1) % 3 == 0:
-                            import gc
-                            gc.collect()
+                        # ✅ 渲染完一张立即清理这张图片的中间数据（末页由 finally 的 _cleanup_batch_memory 统一执行全量 GC）
+                        is_last_in_batch = (idx == len(translated_contexts) - 1)
+                        self._cleanup_context_memory(ctx, keep_result=True, gc_collect=not is_last_in_batch)
 
                     except Exception as e:
                         logger.error(f"Error rendering image in batch: {e}", exc_info=True)
@@ -5307,10 +5303,6 @@ class MangaTranslator:
             await self._report_progress('inpainting')
             try:
                 ctx.img_inpainted = await self._run_inpainting(config, ctx)
-                
-                # ✅ Inpainting完成后强制GC和GPU清理
-                self._cleanup_gpu_memory()
-
             except Exception as e:
                 logger.error(f"Error during inpainting:\n{traceback.format_exc()}")
                 if not self.ignore_errors:
