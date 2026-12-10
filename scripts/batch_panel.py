@@ -20,8 +20,8 @@ from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, QTimer, QUrl,
 from PyQt6.QtGui import QDesktopServices, QFont, QColor, QIcon, QPixmap, QPainter, QPen, QPalette
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QApplication, QCheckBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QAbstractItemView, QDialog, QDialogButtonBox, QSizeGrip,
     QStyle, QStyleFactory, QProxyStyle, QStyleOption, QStyledItemDelegate, QStyleOptionViewItem, QSizePolicy,
@@ -114,6 +114,15 @@ QScrollBar::add-line:horizontal,QScrollBar::sub-line:horizontal { width:0; }
 QCheckBox { spacing:7px; background:transparent; }
 QCheckBox::indicator { width:16px; height:16px; }
 QToolTip { color:$text; background:$control; border:1px solid #708da8; padding:5px; }
+QGroupBox { border:1px solid $border; border-radius:8px; margin-top:10px; padding:12px 10px 8px 10px;
+ font-weight:600; color:$info; }
+QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 6px; }
+QLabel#settingsHint { color:$muted; font-size:12px; }
+QMenu { background:$surface; color:$text; border:1px solid $border; border-radius:6px; padding:4px; }
+QMenu::item { padding:6px 18px 6px 12px; border-radius:4px; }
+QMenu::item:selected { background:$selected; color:white; }
+QMenu::item:disabled { color:#6c8096; }
+QMenu::separator { height:1px; background:$separator; margin:4px 8px; }
 QWidget#backendbar { background:#0d1721; border-top:1px solid $border; }
 """).substitute(THEME)
 
@@ -637,12 +646,12 @@ class Panel(QMainWindow):
         locate = QPushButton('定位執行中')
         locate.clicked.connect(self.locate_running)
         actions.addWidget(locate)
-        open_button = QPushButton('開啟所選輸出')
-        open_button.clicked.connect(self.open_result)
-        actions.addWidget(open_button)
-        log_button = QPushButton('查看完整日誌')
-        log_button.clicked.connect(self.open_log)
-        actions.addWidget(log_button)
+        self.open_output_button = QPushButton('開啟所選輸出')
+        self.open_output_button.clicked.connect(self.open_result)
+        actions.addWidget(self.open_output_button)
+        self.open_log_button = QPushButton('查看完整日誌')
+        self.open_log_button.clicked.connect(self.open_log)
+        actions.addWidget(self.open_log_button)
         layout.addLayout(actions)
         self.stats = BatchSummary()
         layout.addWidget(self.stats)
@@ -675,6 +684,9 @@ class Panel(QMainWindow):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.itemSelectionChanged.connect(self.show_log)
+        self.table.cellDoubleClicked.connect(lambda row, _col: self.open_result_for(row))
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.show_table_menu)
         self.table.itemChanged.connect(lambda item: self.update_summary() if item.column() == 0 else None)
         splitter.addWidget(self.table)
         self.log = QPlainTextEdit()
@@ -752,7 +764,14 @@ class Panel(QMainWindow):
                 flags = item.flags()
                 item.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable if editable
                               else flags & ~Qt.ItemFlag.ItemIsUserCheckable)
+        self.update_row_actions()
         self.update_summary()
+
+    def update_row_actions(self):
+        row = self.table.currentRow()
+        has_row = 0 <= row < len(self.jobs)
+        self.open_output_button.setEnabled(has_row)
+        self.open_log_button.setEnabled(has_row and bool(self.jobs[row].get('path')))
 
     def update_summary(self):
         """Presentation only. Current-run values come exclusively from batch_metrics."""
@@ -1024,6 +1043,8 @@ class Panel(QMainWindow):
             layout.addWidget(widget)
         layout.addWidget(QLabel('開啟時載入上次書庫；不會自動開始翻譯。\n日誌在底部時自動跟隨，往上捲動時保留位置。'))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('確定')
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('取消')
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -1066,49 +1087,107 @@ class Panel(QMainWindow):
         dialog = QDialog(self)
         dialog.setObjectName('batch_settings_dialog')
         dialog.setWindowTitle('批次設定')
+        dialog.setMinimumWidth(520)
         layout = QVBoxLayout(dialog)
-        layout.addWidget(QLabel('常用設定保留於主畫面；以下為進階參數。'))
-        form = QFormLayout()
+        layout.setSpacing(10)
+        intro = QLabel('常用設定保留於主畫面；滑鼠懸停欄位可查看詳細說明。')
+        intro.setObjectName('settingsHint')
+        layout.addWidget(intro)
         widgets = {}
-        for key, label in (
-            ('attempts', '重試次數（-1 無限重試）'), ('timeout', '單本總逾時（秒，0 關閉）'),
-            ('memory_limit', '固定記憶體限制（MB，0 關閉）'),
-            ('memory_percent', '記憶體比例限制（%，0 關閉）'),
-            ('batch_per_restart', '每隔幾批重啟（0 關閉）'),
-            ('max_image_height', '最大圖片高度（像素，等比例縮小；0 保持原尺寸）'),
-            ('lane_books', '持久 Lane：每程序處理本數（0 關閉＝每本一程序；啟用時不使用子程序模式）'),
-            ('lane_slots', '持久 Lane：每程序並行書數（0＝自動：≤3本 3×1、4–5本 2×2、≥6本 3×2；1＝單書序列）'),
-        ):
+
+        def make_spin(key, tip):
             widget = QSpinBox()
             widget.setObjectName(key)
             widget.setRange(*BATCH_RANGES[key])
             widget.setValue(draft[key])
+            widget.setMinimumWidth(130)
+            widget.setToolTip(tip)
             widgets[key] = widget
-            form.addRow(label, widget)
-        for key, label in (('intra_book_concurrent', '書內並行'), ('use_subprocess', '子程序模式')):
-            widget = QCheckBox()
-            widget.setObjectName(key)
-            widget.setChecked(draft[key])
-            widgets[key] = widget
-            form.addRow(label, widget)
-        layout.addLayout(form)
-        overwrite = QCheckBox('覆寫既有輸出（關閉時跳過已存在的圖片）')
-        overwrite.setObjectName('force')
-        overwrite.setChecked(draft['force'])
-        layout.addWidget(overwrite)
+            return widget
+
+        def add_group(title, spin_rows, checks=()):
+            group = QGroupBox(title)
+            group_layout = QVBoxLayout(group)
+            group_layout.setSpacing(6)
+            form = QFormLayout()
+            form.setHorizontalSpacing(14)
+            form.setVerticalSpacing(6)
+            for key, label, tip in spin_rows:
+                lbl = QLabel(label)
+                lbl.setMinimumWidth(175)
+                lbl.setToolTip(tip)
+                form.addRow(lbl, make_spin(key, tip))
+            group_layout.addLayout(form)
+            for key, label, tip in checks:
+                cb = QCheckBox(label)
+                cb.setObjectName(key)
+                cb.setChecked(draft[key])
+                cb.setToolTip(tip)
+                widgets[key] = cb
+                group_layout.addWidget(cb)
+            layout.addWidget(group)
+            return group_layout
+
+        lane_layout = add_group(
+            '效能與並行 Lane',
+            (
+                ('lane_books', '持久 Lane 每程序本數', '0 關閉＝每本獨立程序；啟用時自動略過子程序模式'),
+                ('lane_slots', '持久 Lane 每程序並行書數', '0＝自動（≤3本 3×1、4–5本 2×2、≥6本 3×2）；1＝單書序列'),
+            ),
+            (
+                ('intra_book_concurrent', '書內並行（多頁管線並行處理）', '同一本書內同時推進偵測／OCR／翻譯／修復階段'),
+                ('use_subprocess', '子程序模式（僅持久 Lane 關閉時生效）', '每本／每批獨立子程序；開啟持久 Lane 時會自動略過'),
+            ),
+        )
+        subprocess_hint = QLabel('提示：目前持久 Lane 已啟用，子程序模式將自動略過。')
+        subprocess_hint.setObjectName('settingsHint')
+        subprocess_hint.setWordWrap(True)
+        lane_layout.addWidget(subprocess_hint)
+
+        def sync_subprocess_hint():
+            subprocess_hint.setVisible(widgets['lane_books'].value() > 0)
+
+        widgets['lane_books'].valueChanged.connect(lambda _v: sync_subprocess_hint())
+        sync_subprocess_hint()
+
+        add_group(
+            '穩定度與記憶體保護',
+            (
+                ('attempts', '重試次數', '-1 表示無限重試'),
+                ('timeout', '單本總逾時（秒）', '0 關閉單本總逾時限制'),
+                ('memory_limit', '固定記憶體限制（MB）', '0 關閉固定記憶體上限'),
+                ('memory_percent', '記憶體比例限制（%）', '0 關閉系統記憶體比例上限'),
+                ('batch_per_restart', '每隔幾批重啟', '0 關閉定期重啟'),
+            ),
+        )
+
+        add_group(
+            '圖片與輸出',
+            (
+                ('max_image_height', '最大圖片高度（像素）', '超過高度時等比例縮小；0 保持原尺寸'),
+            ),
+            (
+                ('force', '覆寫既有輸出（關閉時跳過已存在的圖片）', '勾選後強制重新翻譯所有頁面'),
+            ),
+        )
+
         reset = QPushButton('還原 GUI 預設（包含主畫面參數）')
         reset.setObjectName('reset_batch_defaults')
         layout.addWidget(reset)
+
         def reset_values():
             draft.update(self.default_batch_settings())
-            overwrite.setChecked(draft['force'])
             for key, widget in widgets.items():
                 if isinstance(widget, QCheckBox):
                     widget.setChecked(draft[key])
                 else:
                     widget.setValue(draft[key])
+            sync_subprocess_hint()
+
         reset.clicked.connect(reset_values)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText('確定')
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setText('取消')
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
@@ -1116,7 +1195,6 @@ class Panel(QMainWindow):
         if dialog.exec():
             draft.update({key: widget.isChecked() if isinstance(widget, QCheckBox) else widget.value()
                           for key, widget in widgets.items()})
-            draft['force'] = overwrite.isChecked()
             self.apply_batch_settings(draft)
 
     @staticmethod
@@ -1828,6 +1906,7 @@ class Panel(QMainWindow):
             self.table.item(row, 3).setText(elapsed)
 
     def show_log(self):
+        self.update_row_actions()
         row = self.table.currentRow()
         if row < 0 or row >= len(self.jobs):
             return
@@ -1840,16 +1919,47 @@ class Panel(QMainWindow):
             self.log.setPlainText(text)
             scrollbar.setValue(scrollbar.maximum() if follow else previous)
 
-    def open_log(self):
-        row = self.table.currentRow()
-        if 0 <= row < len(self.jobs) and self.jobs[row]['path']:
+    def open_log_for(self, row):
+        if 0 <= row < len(self.jobs) and self.jobs[row].get('path'):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.jobs[row]['path'])))
 
-    def open_result(self):
-        row = self.table.currentRow()
+    def open_log(self):
+        self.open_log_for(self.table.currentRow())
+
+    def open_result_for(self, row):
         if 0 <= row < len(self.jobs):
             path = self.jobs[row]['book'] / 'result'
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path if path.exists() else path.parent)))
+
+    def open_result(self):
+        self.open_result_for(self.table.currentRow())
+
+    def build_table_menu(self, row):
+        if not 0 <= row < len(self.jobs):
+            return None
+        job = self.jobs[row]
+        menu = QMenu(self)
+        open_out = menu.addAction('開啟輸出資料夾')
+        open_out.triggered.connect(lambda: self.open_result_for(row))
+        open_log = menu.addAction('查看完整日誌')
+        open_log.setEnabled(bool(job.get('path')))
+        open_log.triggered.connect(lambda: self.open_log_for(row))
+        menu.addSeparator()
+        copy_name = menu.addAction('複製書名')
+        copy_name.triggered.connect(lambda: QApplication.clipboard().setText(job['book'].name))
+        copy_path = menu.addAction('複製書籍路徑')
+        copy_path.triggered.connect(lambda: QApplication.clipboard().setText(str(job['book'])))
+        return menu
+
+    def show_table_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        row = index.row()
+        self.table.selectRow(row)
+        menu = self.build_table_menu(row)
+        if menu is not None:
+            menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def mousePressEvent(self, event):
         # Include the narrow outer edge above/beside the custom titlebar.
