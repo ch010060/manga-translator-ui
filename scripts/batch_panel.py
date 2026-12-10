@@ -375,30 +375,65 @@ LOG_SUCCESS_RE = re.compile(r'(?:Result=已完成|✅|已完成|完成\s+\d+/\d+
 LOG_META_RE = re.compile(r'(?:\[Batch panel\]|\[LANE_EVENT\])')
 
 
+def classify_log_line(line):
+    """Classify one log line into 'error', 'warning', 'success', 'meta', or None.
+
+    Structured `[LANE_EVENT]` JSON lines are classified by their parsed payload values
+    rather than key names (a clean `book_done` contains `"error": null` / `"interrupted": null`).
+    """
+    if not line:
+        return None
+    at = line.find(LANE_EVENT_PREFIX)
+    if at >= 0:
+        payload = line[at + len(LANE_EVENT_PREFIX):]
+        try:
+            event, end = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            event, end = None, 0
+        if isinstance(event, dict):
+            if event.get('error') or event.get('failed'):
+                return 'error'
+            if event.get('interrupted') or event.get('warnings') or event.get('event') == 'lane_exit':
+                return 'warning'
+            surrounding = line[:at] + payload[end:]
+            if surrounding.strip():
+                if LOG_ERROR_RE.search(surrounding):
+                    return 'error'
+                if LOG_WARNING_RE.search(surrounding):
+                    return 'warning'
+            return 'meta'
+    if LOG_ERROR_RE.search(line):
+        return 'error'
+    if LOG_WARNING_RE.search(line):
+        return 'warning'
+    if LOG_SUCCESS_RE.search(line):
+        return 'success'
+    if LOG_META_RE.search(line):
+        return 'meta'
+    return None
+
+
 class LogHighlighter(QSyntaxHighlighter):
     """Lightweight line-level coloring so errors and warnings stand out in shared lane logs."""
     def __init__(self, document):
         super().__init__(document)
-        self.rules = []
-        for pattern, color, bold in (
-            (LOG_ERROR_RE, THEME['error'], True),
-            (LOG_WARNING_RE, THEME['warning'], False),
-            (LOG_SUCCESS_RE, THEME['success'], False),
-            (LOG_META_RE, THEME['info'], False),
+        self.formats = {}
+        for level, color, bold in (
+            ('error', THEME['error'], True),
+            ('warning', THEME['warning'], False),
+            ('success', THEME['success'], False),
+            ('meta', THEME['info'], False),
         ):
             fmt = QTextCharFormat()
             fmt.setForeground(QColor(color))
             if bold:
                 fmt.setFontWeight(QFont.Weight.Bold)
-            self.rules.append((pattern, fmt))
+            self.formats[level] = fmt
 
     def highlightBlock(self, text):
-        if not text:
-            return
-        for pattern, fmt in self.rules:
-            if pattern.search(text):
-                self.setFormat(0, len(text), fmt)
-                return
+        level = classify_log_line(text)
+        if level:
+            self.setFormat(0, len(text), self.formats[level])
 
 
 def decorate_buttons(parent):
@@ -2075,7 +2110,7 @@ class Panel(QMainWindow):
         tail = job['tail']
         if self.log_errors_only.isChecked():
             matched = [line for line in tail.splitlines()
-                       if LOG_ERROR_RE.search(line) or LOG_WARNING_RE.search(line)]
+                       if classify_log_line(line) in ('error', 'warning')]
             tail = '\n'.join(matched) if matched else '（此書目前無錯誤或警告訊息）'
         text = (str(job['path']) + '\n\n' if job['path'] else '') + tail
         if self.log.toPlainText() != text:

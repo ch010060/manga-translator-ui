@@ -145,6 +145,34 @@ class FilterAndLogTests(unittest.TestCase):
         self.window.table.selectRow(1)
         self.assertIn('無錯誤或警告訊息', self.window.log.toPlainText())
 
+    def test_lane_event_lines_classify_by_payload_values_not_json_keys(self):
+        clean_evt = ('[LANE_EVENT] {"event": "book_done", "book": "a", "error": null, '
+                     '"failed": 0, "interrupted": null, "warnings": 0}')
+        warn_evt = ('[LANE_EVENT] {"event": "book_done", "book": "b", "error": null, '
+                    '"failed": 0, "interrupted": null, "warnings": 2}')
+        err_evt = ('[LANE_EVENT] {"event": "book_done", "book": "c", "error": "OOM", '
+                   '"failed": 1, "interrupted": null, "warnings": 0}')
+        exit_evt = '[LANE_EVENT] {"event": "lane_exit", "reason": "memory", "remaining": ["d"]}'
+        merged_err = 'ERROR: boom' + clean_evt
+
+        self.assertEqual(panel.classify_log_line(clean_evt), 'meta')
+        self.assertEqual(panel.classify_log_line(warn_evt), 'warning')
+        self.assertEqual(panel.classify_log_line(err_evt), 'error')
+        self.assertEqual(panel.classify_log_line(exit_evt), 'warning')
+        self.assertEqual(panel.classify_log_line(merged_err), 'error')
+
+        self.ready_library(1)
+        self.window.jobs[0]['path'] = Path('C:/logs/lane.log')
+        self.window.jobs[0]['tail'] = '\n'.join((clean_evt, warn_evt, err_evt, exit_evt)) + '\n'
+        self.window.table.selectRow(0)
+        self.window.log_toggle.setChecked(True)
+        self.window.log_errors_only.setChecked(True)
+        filtered = self.window.log.toPlainText()
+        self.assertNotIn('"book": "a"', filtered)
+        self.assertIn('"book": "b"', filtered)
+        self.assertIn('"book": "c"', filtered)
+        self.assertIn('"event": "lane_exit"', filtered)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
