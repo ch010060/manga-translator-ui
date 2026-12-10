@@ -5,6 +5,7 @@ import codecs
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -17,10 +18,10 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, QTimer, QUrl, Qt, QThread, pyqtSignal, QSize, QEvent, QObject, QRectF, QPointF
-from PyQt6.QtGui import QDesktopServices, QFont, QColor, QIcon, QPixmap, QPainter, QPen, QPalette
+from PyQt6.QtGui import QDesktopServices, QFont, QColor, QIcon, QPixmap, QPainter, QPen, QPalette, QSyntaxHighlighter, QTextCharFormat
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
-    QApplication, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
+    QApplication, QButtonGroup, QCheckBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
     QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
     QVBoxLayout, QWidget, QAbstractItemView, QDialog, QDialogButtonBox, QSizeGrip,
@@ -103,6 +104,11 @@ QPushButton#start { background:$primary; border-color:#65b3ff; color:white; font
 QPushButton#start:hover { background:#3697f3; }
 QPushButton#stop:enabled { color:#ffd4da; border-color:#a05c67; background:#4a2833; }
 QPushButton:disabled { color:#75889d; background:$disabled; border-color:#34475b; }
+QPushButton[role="chip"] { padding:4px 9px; min-height:20px; border-radius:11px; font-size:12px;
+ background:#162433; border-color:#354e66; color:$muted; }
+QPushButton[role="chip"]:hover { color:$text; border-color:$info; background:$hover; }
+QPushButton[role="chip"]:checked { background:#1d4e78; border-color:$info; color:white; font-weight:600; }
+QPushButton[role="quick"] { padding:4px 8px; min-height:20px; font-size:12px; }
 QTableWidget { background:$table; alternate-background-color:$alternate; color:$text;
  border:1px solid $border; border-radius:8px; selection-background-color:$selected; selection-color:white; }
 QTableWidget::item { border-bottom:1px solid $separator; padding:0 4px; }
@@ -361,6 +367,73 @@ class PageProgressDelegate(RowTintDelegate):
         text_rect = option.rect.adjusted(4, 13, -4, -2)
         painter.drawText(text_rect, Qt.AlignmentFlag.AlignCenter, f'{done} / {total}  ({int(ratio*100)}%)')
         painter.restore()
+
+
+LOG_ERROR_RE = re.compile(r'(?:\b(?:ERROR|CRITICAL|FATAL)\b|Traceback|Exception:|失敗|異常退出|❌)', re.IGNORECASE)
+LOG_WARNING_RE = re.compile(r'(?:\b(?:WARNING|WARN)\b|逾時|需檢查|interrupted|⚠️)', re.IGNORECASE)
+LOG_SUCCESS_RE = re.compile(r'(?:Result=已完成|✅|已完成|完成\s+\d+/\d+)')
+LOG_META_RE = re.compile(r'(?:\[Batch panel\]|\[LANE_EVENT\])')
+
+
+def classify_log_line(line):
+    """Classify one log line into 'error', 'warning', 'success', 'meta', or None.
+
+    Structured `[LANE_EVENT]` JSON lines are classified by their parsed payload values
+    rather than key names (a clean `book_done` contains `"error": null` / `"interrupted": null`).
+    """
+    if not line:
+        return None
+    at = line.find(LANE_EVENT_PREFIX)
+    if at >= 0:
+        payload = line[at + len(LANE_EVENT_PREFIX):]
+        try:
+            event, end = json.JSONDecoder().raw_decode(payload)
+        except ValueError:
+            event, end = None, 0
+        if isinstance(event, dict):
+            if event.get('error') or event.get('failed'):
+                return 'error'
+            if event.get('interrupted') or event.get('warnings') or event.get('event') == 'lane_exit':
+                return 'warning'
+            surrounding = line[:at] + payload[end:]
+            if surrounding.strip():
+                if LOG_ERROR_RE.search(surrounding):
+                    return 'error'
+                if LOG_WARNING_RE.search(surrounding):
+                    return 'warning'
+            return 'meta'
+    if LOG_ERROR_RE.search(line):
+        return 'error'
+    if LOG_WARNING_RE.search(line):
+        return 'warning'
+    if LOG_SUCCESS_RE.search(line):
+        return 'success'
+    if LOG_META_RE.search(line):
+        return 'meta'
+    return None
+
+
+class LogHighlighter(QSyntaxHighlighter):
+    """Lightweight line-level coloring so errors and warnings stand out in shared lane logs."""
+    def __init__(self, document):
+        super().__init__(document)
+        self.formats = {}
+        for level, color, bold in (
+            ('error', THEME['error'], True),
+            ('warning', THEME['warning'], False),
+            ('success', THEME['success'], False),
+            ('meta', THEME['info'], False),
+        ):
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(color))
+            if bold:
+                fmt.setFontWeight(QFont.Weight.Bold)
+            self.formats[level] = fmt
+
+    def highlightBlock(self, text):
+        level = classify_log_line(text)
+        if level:
+            self.setFormat(0, len(text), self.formats[level])
 
 
 def decorate_buttons(parent):
@@ -721,9 +794,41 @@ class Panel(QMainWindow):
         self.search = QLineEdit()
         self.search.setPlaceholderText('搜尋書名…')
         self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(140)
         self.search.addAction(action_icon('search'), QLineEdit.ActionPosition.LeadingPosition)
         self.search.textChanged.connect(self.filter_books)
-        layout.addWidget(self.search)
+        filter_bar = QHBoxLayout()
+        filter_bar.setSpacing(6)
+        filter_bar.addWidget(self.search, 1)
+        self.active_filter = 'all'
+        self.filter_group = QButtonGroup(self)
+        self.filter_group.setExclusive(True)
+        self.filter_buttons = {}
+        for key, label in (('all', '全部'), ('running', '執行中'), ('attention', '失敗・警告'),
+                           ('pending', '未完成'), ('done', '已完成')):
+            chip = QPushButton(label)
+            chip.setObjectName(f'filter_{key}')
+            chip.setProperty('role', 'chip')
+            chip.setCheckable(True)
+            chip.setChecked(key == 'all')
+            chip.clicked.connect(lambda _checked=False, k=key: self.set_status_filter(k))
+            self.filter_group.addButton(chip)
+            self.filter_buttons[key] = chip
+            filter_bar.addWidget(chip)
+        self.select_all_button = QPushButton('全選')
+        self.select_none_button = QPushButton('全不選')
+        self.select_pending_button = QPushButton('選未完成')
+        for button, mode, tip in (
+            (self.select_all_button, 'all', '勾選目前篩選結果中的全部書籍'),
+            (self.select_none_button, 'none', '取消勾選目前篩選結果中的書籍'),
+            (self.select_pending_button, 'pending', '只勾選目前篩選結果中尚未完成的書籍'),
+        ):
+            button.setObjectName(f'select_{mode}')
+            button.setProperty('role', 'quick')
+            button.setToolTip(tip)
+            button.clicked.connect(lambda _checked=False, m=mode: self.apply_selection(m))
+            filter_bar.addWidget(button)
+        layout.addLayout(filter_bar)
         splitter = QSplitter(Qt.Orientation.Vertical)
         self.content_splitter = splitter
         self.table = QTableWidget(0, 4)
@@ -754,15 +859,26 @@ class Panel(QMainWindow):
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1500)
         self.log.setPlaceholderText('選取書籍，查看最近的執行日誌。完整日誌保存在 result/batch_logs。')
+        self.log_highlighter = LogHighlighter(self.log.document())
         splitter.addWidget(self.log)
         self.log.hide()
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 0)
         splitter.setSizes([600, 0])
         layout.addWidget(splitter, 1)
+        log_bar = QHBoxLayout()
+        log_bar.setSpacing(12)
         self.log_toggle = QCheckBox('顯示執行日誌')
         self.log_toggle.toggled.connect(self.toggle_log)
-        layout.addWidget(self.log_toggle)
+        log_bar.addWidget(self.log_toggle)
+        self.log_errors_only = QCheckBox('僅顯示錯誤／警告')
+        self.log_errors_only.setObjectName('log_errors_only')
+        self.log_errors_only.setToolTip('只顯示包含 ERROR / WARNING / 逾時 / 失敗 / 需檢查 的日誌列')
+        self.log_errors_only.toggled.connect(self.show_log)
+        self.log_errors_only.hide()
+        log_bar.addWidget(self.log_errors_only)
+        log_bar.addStretch()
+        layout.addLayout(log_bar)
         self.overall = QProgressBar()
         self.overall.setFormat('等待開始')
         layout.addWidget(self.overall)
@@ -815,6 +931,8 @@ class Panel(QMainWindow):
         self.batch_settings_button.setEnabled(editable)
         self.scan_button.setEnabled(editable)
         self.clear_button.setEnabled(editable)
+        for button in (self.select_all_button, self.select_none_button, self.select_pending_button):
+            button.setEnabled(editable and bool(self.jobs))
         self.start_button.setEnabled(editable and (self.backend_ok or checking))
         self.stop_button.setEnabled(self.has_owned_processes() and
                                     any(j.get('process') is not None and j.get('cleanup') is None for j in self.jobs))
@@ -916,12 +1034,15 @@ class Panel(QMainWindow):
         self.table.setRowCount(0)
         self.log.clear()
         self.search.clear()
+        self.active_filter = 'all'
+        self.filter_buttons['all'].setChecked(True)
         self.scanned_root = None
         self.stats.setText('任務已清空')
         self.transition(Lifecycle.IDLE)
 
     def toggle_log(self, visible):
         self.log.setVisible(visible)
+        self.log_errors_only.setVisible(visible)
         if visible:
             available = max(1, self.content_splitter.height())
             log_height = min(220, max(100, available // 3))
@@ -964,10 +1085,54 @@ class Panel(QMainWindow):
                 watched.unsetCursor()
         return super().eventFilter(watched, event)
 
+    def set_status_filter(self, key):
+        self.active_filter = key
+        self.filter_books()
+
+    def matches_status_filter(self, job):
+        mode = self.active_filter
+        if mode == 'all':
+            return True
+        status = job['status']
+        if mode == 'running':
+            return status == '執行中' and not job.get('lane_waiting')
+        if mode == 'attention':
+            return (status in ('失敗', '異常退出', '清理失敗', '停滯逾時', '總時間逾時', '已停止')
+                    or bool((job.get('lane_event') or {}).get('warnings')))
+        if mode == 'pending':
+            return status != '已完成'
+        if mode == 'done':
+            return status == '已完成'
+        return True
+
     def filter_books(self):
         query = self.search.text().strip().casefold()
         for row, job in enumerate(self.jobs):
-            self.table.setRowHidden(row, query not in job['book'].name.casefold())
+            hidden = (query not in job['book'].name.casefold()) or not self.matches_status_filter(job)
+            self.table.setRowHidden(row, hidden)
+
+    def apply_selection(self, mode):
+        if not self.can_edit_jobs():
+            return
+        self.table.blockSignals(True)
+        try:
+            for row, job in enumerate(self.jobs):
+                if self.table.isRowHidden(row):
+                    continue
+                item = self.table.item(row, 0)
+                if item is None:
+                    continue
+                if mode == 'all':
+                    state = Qt.CheckState.Checked
+                elif mode == 'none':
+                    state = Qt.CheckState.Unchecked
+                else:
+                    state = Qt.CheckState.Checked if job['status'] != '已完成' else Qt.CheckState.Unchecked
+                if item.checkState() != state:
+                    item.setCheckState(state)
+        finally:
+            self.table.blockSignals(False)
+        self.update_summary()
 
     def config_identity(self):
         config = Path(self.config.text()).expanduser().resolve()
@@ -1882,6 +2047,8 @@ class Panel(QMainWindow):
                 elif self.stall.value() and now - job['last'] >= self.stall.value():
                     self.terminate_job(job, '停滯逾時')
             self.render_job_row(row, job)
+        if self.active_filter != 'all':
+            self.filter_books()
         self.complete_batch()
         self.sync_ui()
         if self.run_jobs and self.started:
@@ -1940,7 +2107,12 @@ class Panel(QMainWindow):
         if row < 0 or row >= len(self.jobs):
             return
         job = self.jobs[row]
-        text = (str(job['path']) + '\n\n' if job['path'] else '') + job['tail']
+        tail = job['tail']
+        if self.log_errors_only.isChecked():
+            matched = [line for line in tail.splitlines()
+                       if classify_log_line(line) in ('error', 'warning')]
+            tail = '\n'.join(matched) if matched else '（此書目前無錯誤或警告訊息）'
+        text = (str(job['path']) + '\n\n' if job['path'] else '') + tail
         if self.log.toPlainText() != text:
             scrollbar = self.log.verticalScrollBar()
             follow = self.log_follow and scrollbar.value() >= scrollbar.maximum() - 3
