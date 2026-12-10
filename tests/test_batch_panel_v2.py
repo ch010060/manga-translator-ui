@@ -78,7 +78,7 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(self.window.stats.state_label.text(), 'READY')
         self.assertIn('2 本', self.window.stats.detail.text())
         self.assertIn('4 頁', self.window.stats.detail.text())
-        self.assertEqual(self.window.table.rowHeight(0), 32)
+        self.assertEqual(self.window.table.rowHeight(0), panel.ROW_HEIGHT)
         self.assertEqual(self.window.table.columnCount(), 4)
 
     def test_V02_running_uses_batch_metrics(self):
@@ -114,7 +114,7 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(self.window.table.textElideMode(), Qt.TextElideMode.ElideRight)
         self.assertFalse(self.window.table.wordWrap())
         self.assertGreater(self.window.table.fontMetrics().horizontalAdvance(title), self.window.table.columnWidth(0))
-        self.assertEqual(self.window.table.rowHeight(0), 32)
+        self.assertEqual(self.window.table.rowHeight(0), panel.ROW_HEIGHT)
 
     def paint_progress(self, done, total, status):
         item = self.window.table.item(0, 2)
@@ -295,6 +295,43 @@ class V2Tests(unittest.TestCase):
         QTest.mouseDClick(self.window.titlebar, Qt.MouseButton.LeftButton, pos=point)
         self.pump(lambda: not self.window.isMaximized() and self.window.geometry() == normal_geometry)
         self.assertTrue(self.window.windowFlags() & Qt.WindowType.FramelessWindowHint)
+
+    def test_V16_readability_alert_strategy_eta_tints_and_spinbox(self):
+        self.ready_library(3)
+        self.assertGreaterEqual(self.window.table.columnWidth(1), 180)
+        self.assertGreaterEqual(self.window.overall.minimumHeight(), 22)
+        self.seed(('執行中', '失敗', '已完成'), (1, 0, 2))
+        self.window.advanced['lane_books'] = 12
+        self.window.run_process_limit, self.window.run_lane_slots = 3, 2
+        self.window.jobs[2]['lane_event'] = {'warnings': 2, 'warning_pages': ['001.png', '002.png']}
+        for row, job in enumerate(self.window.jobs):
+            self.window.render_job_row(row, job)
+        self.window.update_summary()
+        self.assertEqual(self.window.table.item(0, 1).data(panel.ROW_TINT_ROLE), 'info')
+        self.assertEqual(self.window.table.item(1, 1).data(panel.ROW_TINT_ROLE), 'error')
+        self.assertEqual(self.window.table.item(2, 1).data(panel.ROW_TINT_ROLE), 'warning')
+        self.assertIn('2 頁需檢查', self.window.table.item(2, 1).text())
+        self.assertFalse(self.window.stats.alert_badge.isHidden())
+        self.assertEqual(self.window.stats.alert_badge.property('tone'), 'error')
+        self.assertIn('失敗 1 本', self.window.stats.alert_badge.text())
+        self.assertIn('策略 3×2（6 槽）', self.window.stats.detail.text())
+        self.assertIn('頁/分', self.window.stats.detail.text())
+        self.assertIn('剩餘約', self.window.stats.detail.text())
+        # Finished cleanly with warnings transitions summary tone/state to warning.
+        self.seed(('已完成', '已完成', '已完成'), (2, 2, 2))
+        self.window.jobs[0]['lane_event'] = {'warnings': 1, 'warning_pages': ['001.png']}
+        self.window.complete_batch()
+        self.assertEqual(self.window.stats.state_label.text(), '完成含警告')
+        self.assertEqual(self.window.stats.property('tone'), 'warning')
+        self.assertEqual(self.window.stats.alert_badge.property('tone'), 'warning')
+        self.assertIsNone(self.window.table.item(1, 1).data(panel.ROW_TINT_ROLE))
+        # SpinBox renders bright chevron strokes inside its up-button region (antialiased & DPI-safe).
+        spin = panel.SpinBox()
+        spin.resize(120, 32)
+        image = spin.grab().toImage()
+        self.assertTrue(any(image.pixelColor(x, y).lightness() > 140
+                            for x in range(int(image.width() * 0.8), image.width())
+                            for y in range(0, image.height() // 2)))
 
 
 if __name__ == '__main__':
