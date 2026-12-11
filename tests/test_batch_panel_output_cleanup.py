@@ -32,6 +32,12 @@ for source in book.glob('*.png'):
     mapping[str(target)] = str(source)
 if not (mode == 'missing_map' and book.name == 'b'):
     (result/'translation_map.json').write_text(json.dumps(mapping), encoding='utf-8')
+if mode != 'no_receipt':
+    skipped = len(mapping) if mode == 'skipped' else 0
+    receipt = dict(event='book_done', book=str(book), error=None, interrupted=None,
+                   success=len(mapping)-skipped, failed=0, skipped=skipped, total=len(mapping),
+                   warnings=int(mode == 'warning' and book.name == 'b'))
+    print('[LANE_EVENT] ' + json.dumps(receipt), flush=True)
 print('saved', flush=True)
 if mode == 'gate' and book.name == 'b':
     while not (book.parent/'release').exists(): time.sleep(.01)
@@ -59,12 +65,20 @@ GuiCleanupTests.setUp = setUp
 class Cases(GuiCleanupTests):
     @unittest.skipUnless(os.environ.get('MANGA_GUI_REAL_CLEANUP_TEST') == '1', 'Opt-in actual model acceptance')
     def test_real_models_three_books_copied_pages(self):
+        self.real_models_acceptance(lane_books=12)
+
+    @unittest.skipUnless(os.environ.get('MANGA_GUI_REAL_CLEANUP_TEST') == '1', 'Opt-in actual model acceptance')
+    def test_real_models_non_lane_three_books_copied_pages(self):
+        self.real_models_acceptance(lane_books=0)
+
+    def real_models_acceptance(self, lane_books):
         import hashlib
         import time
         self.patches[2].stop()
         self.patches[3].stop()
         self.window.config.setText(str(REAL_PROJECT_ROOT/'examples/config.json'))
-        self.window.advanced.update(lane_books=12, lane_slots=0, intra_book_concurrent=True)
+        self.window.advanced.update(lane_books=lane_books, lane_slots=0, intra_book_concurrent=True,
+                                    use_subprocess=False)
         self.window.concurrent.setValue(3)
         self.window.cleanup_outputs.setChecked(True)
         source_maps = [p for p in Path('C:/Users/faker/Downloads/idm').rglob('translation_map.json')
@@ -117,7 +131,7 @@ class Cases(GuiCleanupTests):
         self.assertTrue(all(row['all_processes_released'] and row['all_book_end_before_cleanup'] for row in observations))
         self.assertTrue(all(j.get('archived') for j in self.window.run_jobs))
         self.assertEqual(sources, {p: digest(p) for p in sources})
-        print(json.dumps({'real_model_acceptance': 'PASS', 'books': 3, 'pages': 6,
+        print(json.dumps({'real_model_acceptance': 'PASS', 'books': 3, 'pages': 6, 'lane_books': lane_books,
                           'cleanup_after_all_exits': observations,
                           'all_retained_sha256_equal': True, 'user_source_unchanged': True,
                           'completion': self.window.completion_text}, ensure_ascii=False))
@@ -152,6 +166,7 @@ class Cases(GuiCleanupTests):
         self.window.begin_translation()
         self.pump(lambda: self.window.jobs[0]['process'] is None and 'saved' in self.window.jobs[1]['tail'])
         self.assertTrue(self.window.has_owned_processes())
+        self.assertEqual(self.window.jobs[1]['status'], '執行中')
         self.assertFalse(self.window.archive_attempted)
         self.assertIsNone(self.window.archive_worker)
         self.assertTrue((a/'result').is_dir())
@@ -205,6 +220,49 @@ class Cases(GuiCleanupTests):
         self.assertTrue((a/'result').is_dir())
         self.assertFalse((b/'result').exists())
         self.assertIn('跳過 1 本', self.window.completion_text)
+
+    def test_non_lane_warning_receipt_preserves_originals_despite_successful_save(self):
+        a, b = self.book('a'), self.book('b')
+        original = (b/'001.png').read_bytes()
+        self.window.cleanup_outputs.setChecked(True)
+        self.launch('warning'); self.settled()
+        self.assertEqual(self.window.advanced['lane_books'], 0)
+        self.assertEqual(self.window.jobs[1]['status'], '已完成')
+        self.assertEqual(self.window.jobs[1]['lane_event']['warnings'], 1)
+        self.assertEqual(self.window.batch_metrics()['warnings'], 1)
+        self.assertFalse((a/'result').exists())
+        self.assertTrue((b/'result').is_dir())
+        self.assertEqual(original, (b/'001.png').read_bytes())
+        self.assertIn('跳過 1 本', self.window.completion_text)
+
+    def test_missing_or_skipped_receipt_never_authorizes_deletion(self):
+        self.book()
+        self.window.cleanup_outputs.setChecked(True)
+        for mode in ('no_receipt', 'skipped'):
+            with self.subTest(mode=mode):
+                book = self.root/'book'
+                if (book/'result').exists():
+                    # Both passes use the same source; force a real worker launch.
+                    for path in (book/'result').iterdir():
+                        path.unlink()
+                    (book/'result').rmdir()
+                original = (book/'001.png').read_bytes()
+                self.launch(mode); self.settled()
+                self.assertTrue((book/'result').exists())
+                self.assertEqual(original, (book/'001.png').read_bytes())
+                self.assertIn('跳過 1 本', self.window.completion_text)
+
+    def test_cleanup_receipt_requires_explicit_complete_counts(self):
+        valid = dict(event='book_done', error=None, interrupted=None, success=2,
+                     failed=0, skipped=0, total=2, warnings=0)
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe({'total': 2, 'lane_event': valid}))
+        variants = [None, {}, {k: v for k, v in valid.items() if k != 'warnings'},
+                    dict(valid, warnings=False), dict(valid, warnings='0'), dict(valid, failed=1),
+                    dict(valid, total=1), dict(valid, success=1, skipped=1),
+                    dict(valid, error='failure'), dict(valid, interrupted='memory')]
+        for event in variants:
+            with self.subTest(event=event):
+                self.assertFalse(panel.Panel.cleanup_receipt_is_safe({'total': 2, 'lane_event': event}))
 
     def test_cleanup_failure_is_visible_and_preserves_originals(self):
         a, b = self.book('a'), self.book('b')

@@ -1094,14 +1094,23 @@ async def run_local_mode(args):
     else:
         # 原有的直接模式
         try:
-            await translate_files(
+            stats = await translate_files(
                 args.input,
                 args.output if hasattr(args, 'output') else None,
                 config_service,
                 verbose=verbose,
                 overwrite=overwrite,
                 args=args
-            )
+            ) or {}
+            # The GUI also needs warning evidence when persistent lanes are off.
+            # Only a single directory has an unambiguous per-book receipt.
+            if len(args.input) == 1 and os.path.isdir(args.input[0]):
+                import json
+                event = {'event': 'book_done', 'book': os.path.abspath(args.input[0]),
+                         'error': stats.get('error'), 'interrupted': None,
+                         'warning_pages': stats.get('warning_pages', []),
+                         **{key: stats.get(key) for key in ('success', 'failed', 'skipped', 'total', 'warnings')}}
+                print(LANE_EVENT_PREFIX + json.dumps(event, ensure_ascii=False), flush=True)
         except KeyboardInterrupt:
             print("\n\n⚠️  用户取消")
             sys.exit(0)

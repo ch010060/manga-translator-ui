@@ -7,8 +7,28 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+import pytest
 
 from manga_translator.mode import local
+
+
+@pytest.mark.parametrize('warnings', [0, 1, None])
+def test_direct_mode_emits_explicit_warning_receipt(tmp_path, capsys, warnings):
+    book = tmp_path/'book'
+    book.mkdir()
+    stats = dict(success=1, failed=0, skipped=0, total=1, error=None)
+    if warnings is not None:
+        stats['warnings'] = warnings
+    args = types.SimpleNamespace(input=[str(book)], output=None, subprocess=False, book_lane=False)
+    with mock.patch('desktop_qt_ui.services.config_service.ConfigService'), \
+         mock.patch.object(local, 'translate_files', mock.AsyncMock(return_value=stats)):
+        asyncio.run(local.run_local_mode(args))
+    events = [json.loads(line[len(local.LANE_EVENT_PREFIX):]) for line in capsys.readouterr().out.splitlines()
+              if line.startswith(local.LANE_EVENT_PREFIX)]
+    assert len(events) == 1
+    assert events[0]['book'] == str(book.resolve())
+    assert events[0]['warnings'] is warnings
+    assert events[0]['success'] == events[0]['total'] == 1
 
 
 def test_real_sakura_fallback_reaches_cli_statistics(tmp_path, capsys):

@@ -44,7 +44,7 @@ BATCH_RANGES = {
     'max_image_height': (0, 2147483647),
 }
 BATCH_FLAGS = ('intra_book_concurrent', 'use_subprocess', 'force')
-LANE_EVENT_PREFIX = '[LANE_EVENT] '  # printed by `local --book-lane`, one JSON object per book
+LANE_EVENT_PREFIX = '[LANE_EVENT] '  # CLI completion receipt, one JSON object per book
 LANE_STOP = '__lane__'  # stop reason for a lane leader stopped on behalf of another book
 LANE_MEMORY_REQUEUES = 3  # per book, only when the book was running when the RAM limit stopped the lane
 LANE_MEMORY_STREAK = 5  # consecutive RAM-limit lane exits with no book completed -> stop scheduling
@@ -1839,16 +1839,15 @@ class Panel(QMainWindow):
             job['file'].flush()
         text = job['decoder'].decode(data)
         job['tail'] = (job['tail'] + text)[-60000:]
-        if job.get('lane'):
-            self.lane_events(job, text)
+        self.lane_events(job, text)
 
     @staticmethod
     def same_path(a, b):
         return os.path.normcase(os.path.realpath(str(a))) == os.path.normcase(os.path.realpath(str(b)))
 
     def lane_events(self, leader, text):
-        """Validate completed books immediately while retaining the shared lane process."""
-        lane = leader['lane']
+        """Read book receipts; only lanes may validate completion before process exit."""
+        lane = leader.get('lane') or [leader]
         buf = leader['event_buf'] + text
         *lines, leader['event_buf'] = buf.split('\n')
         for line in lines:
@@ -1872,7 +1871,8 @@ class Panel(QMainWindow):
                     matched = True
                     member['lane_event'] = event
                     member['lane_waiting'] = False
-                    if not event.get('error') and not event.get('failed') and not event.get('interrupted'):
+                    if (leader.get('lane') and not event.get('error') and not event.get('failed')
+                            and not event.get('interrupted')):
                         done, errors = validate_outputs(
                             member['outputs'], member.get('baseline') if self.options.force else None)
                         if not errors:
@@ -2122,10 +2122,10 @@ class Panel(QMainWindow):
             targets = []
             for index, job in enumerate(self.run_jobs):
                 if (job['status'] == '已完成' and not job.get('error') and not job.get('archive_protected')
-                        and not (job.get('lane_event') or {}).get('warnings') and not job.get('stop_reason')):
+                        and self.cleanup_receipt_is_safe(job) and not job.get('stop_reason')):
                     targets.append((index, job['book'], tuple(job['outputs'])))
                 else:
-                    self.job_message(job, '成品清理跳過：作品未確認完整成功、含翻譯警告或已清理')
+                    self.job_message(job, '成品清理跳過：缺少明確的全頁無警告完成回報、含翻譯警告、未成功或已清理')
             self.archive_skipped = len(self.run_jobs) - len(targets)
             if targets:
                 self.archive_progress = f'準備清理 {len(targets)} 本成功作品'
@@ -2160,6 +2160,17 @@ class Panel(QMainWindow):
             self.notify_completion(title, failed or any(j.get('archive_error') for j in self.run_jobs))
         if self.queued_check is not None:
             self.check_delay.start()
+
+    @staticmethod
+    def cleanup_receipt_is_safe(job):
+        event = job.get('lane_event')
+        if not isinstance(event, dict) or event.get('event') != 'book_done':
+            return False
+        counts = ('success', 'failed', 'skipped', 'total', 'warnings')
+        return (all(type(event.get(key)) is int for key in counts)
+                and event['total'] == event['success'] == job['total'] > 0
+                and event['failed'] == event['skipped'] == event['warnings'] == 0
+                and 'error' in event and event['error'] is None and not event.get('interrupted'))
 
     def archive_status(self, text):
         self.archive_progress = text
