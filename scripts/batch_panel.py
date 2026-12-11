@@ -30,6 +30,7 @@ from PyQt6.QtWidgets import (
 
 import headless_batch_by_first_level_dirs as batch
 from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, validate_outputs
+from batch_output_cleanup import archived_outputs, cleanup_completed_book, has_archive_record
 
 
 # QSpinBox is signed 32-bit. Use the full safe positive range rather than
@@ -557,7 +558,26 @@ class Lifecycle(Enum):
     PREFLIGHT = auto()
     RUNNING = auto()
     STOPPING = auto()
+    ARCHIVING = auto()
     FINISHED = auto()
+
+
+class OutputCleanupWorker(QThread):
+    progress = pyqtSignal(str)
+
+    def __init__(self, targets, parent):
+        super().__init__(parent)
+        self.targets = targets
+        self.results = []
+
+    def run(self):
+        for index, book, outputs in self.targets:
+            self.progress.emit(f'正在清理：{book.name}')
+            try:
+                final = cleanup_completed_book(book, outputs)
+                self.results.append((index, final, None))
+            except Exception as exc:
+                self.results.append((index, (), str(exc)))
 
 
 @dataclass(frozen=True)
@@ -705,6 +725,11 @@ class Panel(QMainWindow):
         self.ended = None
         self.batch_stopped = False
         self.cleaners = []
+        self.archive_worker = None
+        self.archive_attempted = False
+        self.archive_progress = ''
+        self.archive_summary = ''
+        self.run_cleanup_enabled = False
         container = QWidget()
         container.setObjectName('surface')
         self.setCentralWidget(container)
@@ -743,6 +768,13 @@ class Panel(QMainWindow):
         self.force.hide()
         options.addStretch()
         form.addRow(options)
+        self.cleanup_outputs = QCheckBox('批次結束後清理原圖與中間產物（永久刪除，選項會記住）')
+        self.cleanup_outputs.setObjectName('cleanup_outputs')
+        self.cleanup_outputs.setToolTip('僅清理本批次確認成功的作品，保留根目錄成品與 translation_map.json。\n'
+                                       '等所有程序退出才執行；停止批次時不清理。清理後無法以原圖重譯。')
+        self.cleanup_outputs.setChecked(self.settings.value('cleanup_outputs', False, type=bool))
+        self.cleanup_outputs.toggled.connect(lambda value: self.settings.setValue('cleanup_outputs', value))
+        form.addRow(self.cleanup_outputs)
         # Keep the library visible on displays with limited logical height.
         # Optional controls expand in place without changing the task layout.
         form.setRowVisible(1, False)
@@ -915,7 +947,7 @@ class Panel(QMainWindow):
         self.sync_ui()
 
     def has_owned_processes(self):
-        return any(job.get('process') is not None or job.get('guard') is not None
+        return getattr(self, 'archive_worker', None) is not None or any(job.get('process') is not None or job.get('guard') is not None
                    or job.get('cleanup') is not None for job in self.jobs)
 
     def can_edit_jobs(self):
@@ -926,14 +958,15 @@ class Panel(QMainWindow):
         legal = {
             Lifecycle.IDLE: {Lifecycle.PREFLIGHT, Lifecycle.RUNNING},
             Lifecycle.PREFLIGHT: {Lifecycle.IDLE, Lifecycle.FINISHED, Lifecycle.RUNNING},
-            Lifecycle.RUNNING: {Lifecycle.STOPPING, Lifecycle.FINISHED},
+            Lifecycle.RUNNING: {Lifecycle.STOPPING, Lifecycle.ARCHIVING, Lifecycle.FINISHED},
             Lifecycle.STOPPING: {Lifecycle.FINISHED},
+            Lifecycle.ARCHIVING: {Lifecycle.FINISHED},
             Lifecycle.FINISHED: {Lifecycle.IDLE, Lifecycle.PREFLIGHT, Lifecycle.RUNNING},
         }
         if state != self.lifecycle and state not in legal[self.lifecycle]:
             raise RuntimeError(f'Illegal lifecycle transition: {self.lifecycle.name} -> {state.name}')
         self.lifecycle = state
-        self.running = state == Lifecycle.RUNNING  # Compatibility for existing P0 callbacks/tests.
+        self.running = state in (Lifecycle.RUNNING, Lifecycle.ARCHIVING)
         self.sync_ui()
 
     def sync_ui(self):
@@ -953,7 +986,7 @@ class Panel(QMainWindow):
             item = self.table.item(row, 0)
             if item is not None:
                 flags = item.flags()
-                item.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable if editable
+                item.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable if editable and not self.jobs[row].get('archive_protected')
                               else flags & ~Qt.ItemFlag.ItemIsUserCheckable)
         self.update_row_actions()
         self.update_summary()
@@ -974,6 +1007,10 @@ class Panel(QMainWindow):
 
     def update_summary(self):
         """Presentation only. Current-run values come exclusively from batch_metrics."""
+        if self.lifecycle == Lifecycle.ARCHIVING:
+            self.present_summary('整批翻譯已結束，成品清理中…', 'info', 'refresh', '成品清理中',
+                                 self.archive_progress, '請等待清理完成，勿關閉程式')
+            return
         if self.lifecycle == Lifecycle.PREFLIGHT:
             self.present_summary('檢查翻譯後端中…', 'info', 'refresh', '檢查中',
                                '正在確認翻譯後端，尚未開始處理', '')
@@ -1013,6 +1050,8 @@ class Panel(QMainWindow):
                 tone, icon, state = 'error', 'error', '部分失敗'
             elif self.batch_stopped:
                 tone, icon, state = 'warning', 'stop', '已停止'
+            elif any(j.get('archive_error') for j in self.run_jobs):
+                tone, icon, state = 'warning', 'warning', '清理需確認'
             elif metrics['warnings']:
                 tone, icon, state = 'warning', 'warning', '完成含警告'
             else:
@@ -1040,6 +1079,8 @@ class Panel(QMainWindow):
         self.started = 0.0
         self.ended = None
         self.batch_stopped = False
+        self.archive_attempted = False
+        self.archive_summary = ''
         self.stats.setStyleSheet('')
         self.overall.setRange(0, 100)
         self.overall.setValue(0)
@@ -1147,6 +1188,8 @@ class Panel(QMainWindow):
                     state = Qt.CheckState.Unchecked
                 else:
                     state = Qt.CheckState.Checked if job['status'] != '已完成' else Qt.CheckState.Unchecked
+                if job.get('archive_protected'):
+                    state = Qt.CheckState.Unchecked
                 if item.checkState() != state:
                     item.setCheckState(state)
         finally:
@@ -1497,16 +1540,27 @@ class Panel(QMainWindow):
             self.table.setRowCount(0)
             for book in books:
                 total = batch.count_source_images(book)
-                outputs = expected_outputs(book, output_format)
-                done, validation_errors = validate_outputs(outputs)
+                protected = has_archive_record(book)
+                archive_error = None
+                if protected:
+                    try:
+                        outputs = archived_outputs(book)
+                        total = done = len(outputs)
+                    except (OSError, ValueError) as exc:
+                        outputs, done, archive_error = (), 0, str(exc)
+                else:
+                    outputs = expected_outputs(book, output_format)
+                    done, validation_errors = validate_outputs(outputs)
                 row = self.table.rowCount()
                 self.table.insertRow(row)
                 for col, text in ((0, book.name), (1, '待處理'), (3, '--:--')):
                     self.table.setItem(row, col, QTableWidgetItem(text))
-                self.table.item(row, 0).setCheckState(Qt.CheckState.Checked if done < total else Qt.CheckState.Unchecked)
+                self.table.item(row, 0).setCheckState(Qt.CheckState.Checked if done < total and not protected else Qt.CheckState.Unchecked)
                 self.table.item(row, 0).setToolTip(book.name + '\n' + str(book))
                 self.table.item(row, 0).setIcon(action_icon('book'))
                 status = '已完成' if done >= total else ('部分完成' if done else '待處理')
+                if archive_error:
+                    status = '清理失敗'
                 self.table.item(row, 1).setText(status)
                 self.table.setItem(row, 2, QTableWidgetItem(f'{done} / {total}'))
                 self.table.item(row, 2).setData(PROGRESS_ROLE, (done, total, status))
@@ -1517,7 +1571,8 @@ class Panel(QMainWindow):
                                       process=None, start=None, end=None, last=time.monotonic(),
                                       complete=None, tail='', decoder=None, path=None, file=None,
                                       outputs=outputs, guard=None, cleanup=None, exit_code=None,
-                                      stop_reason=None, error=None))
+                                      stop_reason=None, error=archive_error, archive_protected=protected,
+                                      archived=protected and not archive_error, archive_error=archive_error))
                 self.render_job_row(row, self.jobs[-1])
             self.stats.setText(f'READY    {len(books)} 本書籍  /  {sum(j["total"] for j in self.jobs)} 頁')
             self.settings.setValue('root', self.root.text())
@@ -1554,6 +1609,8 @@ class Panel(QMainWindow):
             job['done'] = 0
         elif selected and valid == len(outputs):
             job['status'] = '已完成'
+        if job.get('archive_protected'):
+            job['status'] = '已完成' if job.get('archived') else '清理失敗'
 
     def begin_translation(self, approved=None):
         # Internal entry used by synthetic P0 tests. GUI Start enters through the
@@ -1575,6 +1632,7 @@ class Panel(QMainWindow):
         selected = (self.pending_selection if self.lifecycle == Lifecycle.PREFLIGHT else
                     tuple(self.jobs[row] for row in range(len(self.jobs))
                           if self.table.item(row, 0).checkState() == Qt.CheckState.Checked))
+        selected = tuple(job for job in selected if not job.get('archive_protected'))
         if not selected:
             QMessageBox.information(self, '尚未選擇書籍', '請先勾選要翻譯的書籍。')
             self.cancel_pending_start()
@@ -1584,7 +1642,8 @@ class Panel(QMainWindow):
             if not Path(self.config.text()).is_file():
                 raise ValueError('設定檔不存在')
             output_format = (batch.load_config_dict(Path(self.config.text())).get('cli') or {}).get('format')
-            output_sets = [expected_outputs(job['book'], output_format) for job in self.jobs]
+            output_sets = [job['outputs'] if job.get('archive_protected') else expected_outputs(job['book'], output_format)
+                           for job in self.jobs]
         except Exception as exc:
             QMessageBox.warning(self, '設定檔錯誤', str(exc))
             self.cancel_pending_start()
@@ -1600,6 +1659,7 @@ class Panel(QMainWindow):
         self.started = time.monotonic()
         self.ended = None
         self.batch_stopped = False
+        self.run_cleanup_enabled = self.cleanup_outputs.isChecked()
         self.lane_memory_streak = 0
         self.lanes_launched = 0
         self.stats.setStyleSheet('')
@@ -2039,6 +2099,8 @@ class Panel(QMainWindow):
         self.sync_ui()
 
     def stop(self):
+        if self.archive_worker is not None:
+            return  # Do not interrupt a destructive promotion/removal transaction.
         if not self.has_owned_processes() and self.lifecycle not in (Lifecycle.RUNNING, Lifecycle.STOPPING):
             return
         self.transition(Lifecycle.STOPPING)
@@ -2052,9 +2114,30 @@ class Panel(QMainWindow):
 
     def complete_batch(self):
         if (self.ended is not None or not self.started or not self.run_jobs
-                or self.lifecycle not in (Lifecycle.RUNNING, Lifecycle.STOPPING)
+                or self.lifecycle not in (Lifecycle.RUNNING, Lifecycle.STOPPING, Lifecycle.ARCHIVING)
                 or self.has_owned_processes() or any(j['status'] == '待處理' for j in self.run_jobs)):
             return
+        if self.run_cleanup_enabled and not self.batch_stopped and not self.archive_attempted:
+            self.archive_attempted = True
+            targets = []
+            for index, job in enumerate(self.run_jobs):
+                if (job['status'] == '已完成' and not job.get('error') and not job.get('archive_protected')
+                        and not (job.get('lane_event') or {}).get('warnings') and not job.get('stop_reason')):
+                    targets.append((index, job['book'], tuple(job['outputs'])))
+                else:
+                    self.job_message(job, '成品清理跳過：作品未確認完整成功、含翻譯警告或已清理')
+            self.archive_skipped = len(self.run_jobs) - len(targets)
+            if targets:
+                self.archive_progress = f'準備清理 {len(targets)} 本成功作品'
+                worker = OutputCleanupWorker(tuple(targets), self)
+                self.archive_worker = worker
+                worker.progress.connect(self.archive_status)
+                generation = self.run_generation
+                worker.finished.connect(lambda: self.archive_finished(worker, generation))
+                self.transition(Lifecycle.ARCHIVING)
+                worker.start()
+                return
+            self.archive_summary = f'清理：成功 0 本、跳過 {self.archive_skipped} 本'
         self.ended = time.monotonic()
         metrics = self.batch_metrics()
         completed, failed = metrics['completed'], metrics['failed']
@@ -2062,18 +2145,57 @@ class Panel(QMainWindow):
             title, color, background = '批次結束，部分工作失敗', '#ffacb4', '#43232d'
         elif self.batch_stopped:
             title, color, background = '工作已停止', '#ffd08c', '#423321'
+        elif any(j.get('archive_error') for j in self.run_jobs):
+            title, color, background = '翻譯完成，部分作品清理失敗', '#ffd08c', '#423321'
         elif any((j.get('lane_event') or {}).get('warnings') for j in self.run_jobs):
             title, color, background = '處理完成，部分翻譯需檢查（含原文回退）', '#ffd08c', '#423321'
         else:
             title, color, background = '全部翻譯完成', '#9aefbc', '#173c2b'
         self.completion_text = (f'{title}   |   {completed} / {metrics["books"]} 本完成'
-                                f'   |   {failed} 本失敗   |   耗時 {batch.elapsed_text(self.started, self.ended)}')
+                                f'   |   {failed} 本失敗   |   耗時 {batch.elapsed_text(self.started, self.ended)}'
+                                + (f'   |   {self.archive_summary}' if self.archive_summary else ''))
         self.stats.setText(self.completion_text)
         self.transition(Lifecycle.FINISHED)
         if self.notify and not self.batch_stopped:
-            self.notify_completion(title, failed)
+            self.notify_completion(title, failed or any(j.get('archive_error') for j in self.run_jobs))
         if self.queued_check is not None:
             self.check_delay.start()
+
+    def archive_status(self, text):
+        self.archive_progress = text
+        self.update_summary()
+
+    def archive_finished(self, worker, generation):
+        if worker is not self.archive_worker or generation != self.run_generation:
+            return
+        failures = 0
+        for index, outputs, error in worker.results:
+            job = self.run_jobs[index]
+            if error:
+                failures += 1
+                job['archive_error'] = error
+                try:
+                    job['archive_protected'] = has_archive_record(job['book'])
+                except OSError:
+                    job['archive_protected'] = True
+                message = f'成品清理失敗：{error}'
+            else:
+                job.update(outputs=outputs, archived=True, archive_protected=True, archive_error=None)
+                message = '成品清理完成：根目錄僅保留結果圖片與 translation_map.json'
+            self.job_message(job, message)
+            if job.get('path'):
+                try:
+                    with job['path'].open('ab') as stream:
+                        stream.write(('\n[Batch panel] ' + message + '\n').encode('utf-8'))
+                except OSError:
+                    pass  # UI retains the outcome even if the log volume is unavailable.
+            self.render_job_row(self.jobs.index(job), job)
+        self.archive_summary = (f'清理：成功 {len(worker.results) - failures} 本、'
+                                f'跳過 {self.archive_skipped} 本、失敗 {failures} 本')
+        self.archive_worker = None
+        worker.deleteLater()
+        self.complete_batch()
+        self.sync_ui()
 
     def notify_completion(self, title, failed):
         QApplication.beep()
@@ -2149,9 +2271,17 @@ class Panel(QMainWindow):
         warnings = (job.get('lane_event') or {}).get('warnings', 0)
         if status == '已完成' and warnings:
             display = f'已完成（{warnings} 頁需檢查）'
+        elif job.get('archive_error'):
+            display = '翻譯完成／清理失敗' if status == '已完成' else '清理待確認'
+        elif job.get('archived'):
+            display = '已完成（已清理）'
         item = self.table.item(row, 1)
         if item.text() != display or item.data(Qt.ItemDataRole.UserRole) != status:
             icon, tone = STATUS_PRESENTATION.get(display, ('clock', 'muted'))
+            if job.get('archived'):
+                icon, tone = 'check', 'success'
+            elif job.get('archive_error'):
+                icon, tone = 'warning', 'warning'
             if status == '已完成' and warnings:
                 icon, tone = 'warning', 'warning'
             item.setText(display)
@@ -2250,7 +2380,8 @@ class Panel(QMainWindow):
 
     def closeEvent(self, event):
         if self.has_owned_processes():
-            QMessageBox.information(self, '工作尚未結束', '請先停止工作，等待子程序結束後再關閉視窗。')
+            QMessageBox.information(self, '工作尚未結束', '成品清理中，請等待完成後再關閉。' if self.archive_worker is not None
+                                    else '請先停止工作，等待子程序結束後再關閉視窗。')
             event.ignore()
             return
         self.closing = True

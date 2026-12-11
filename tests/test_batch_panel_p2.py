@@ -179,9 +179,8 @@ class P2Tests(unittest.TestCase):
         self.assertFalse(self.window.has_owned_processes())
 
     def test_R12_defaults_match_current_headless_parser(self):
-        current=vars(panel.batch.parse_args(['--root','.']))
+        current={**vars(panel.batch.parse_args(['--root','.'])), **panel.GUI_DEFAULTS}
         expected={key:current[key] for key in (*panel.BATCH_RANGES,*panel.BATCH_FLAGS)}
-        expected.update(panel.GUI_DEFAULTS)  # validated GUI-only defaults override the headless parser
         # The shared harness pins lane_books=0 for legacy suites, so compare the defaults themselves;
         # a fresh Panel's initial values are covered in test_batch_panel_defaults.py.
         self.assertEqual(self.window.default_batch_settings(),expected)

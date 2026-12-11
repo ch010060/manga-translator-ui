@@ -241,6 +241,7 @@ scripts/
 scripts/*
 !scripts/headless_batch_by_first_level_dirs.py
 !scripts/batch_job_runtime.py
+!scripts/batch_output_cleanup.py
 
 # CatieCli directory (克隆的外部仓库)
 CatieCli/
