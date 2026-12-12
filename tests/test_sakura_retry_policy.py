@@ -166,6 +166,30 @@ def test_repeat_degeneration_escalates_params_before_split():
     assert recorded[1][2] > recorded[0][2] > 0.1
 
 
+@pytest.mark.parametrize('reason, first, followups', [
+    ('length', '春天', ['春天', '秋天']),
+    ('stop', '春天', ['春天\n秋天']),
+    ('length', '春天\n秋天', []),
+])
+def test_length_only_skips_retry_on_mismatch(reason, first, followups, caplog):
+    translator = _make_translator()
+    replies = [ChatCompletion(
+        id='test', created=0, model='sakura', object='chat.completion',
+        choices=[{'index': 0, 'finish_reason': reason if i == 0 else 'stop',
+                  'message': {'role': 'assistant', 'content': text}}],
+        usage={'prompt_tokens': 1458, 'completion_tokens': 590, 'total_tokens': 2048},
+    ) for i, text in enumerate([first, *followups])]
+    with patch('manga_translator.translators.sakura.openai.AsyncOpenAI') as client, \
+            caplog.at_level(logging.INFO, logger=__name__):
+        create = AsyncMock(side_effect=replies)
+        client.return_value.__aenter__.return_value.chat.completions.create = create
+        result = asyncio.run(translator._translate('JPN', 'CHS', ['春', '秋']))
+    assert result == ['春天', '秋天']
+    assert create.await_count == len(replies)
+    assert f'finish_reason={reason} prompt_tokens=1458 completion_tokens=590' in caplog.text
+    assert not translator._fallback_reasons
+
+
 def test_request_disables_openai_sdk_internal_retries():
     translator = SakuraTranslator()
     response = ChatCompletion(
