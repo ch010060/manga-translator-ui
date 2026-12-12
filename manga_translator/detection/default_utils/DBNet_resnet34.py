@@ -3,7 +3,7 @@ import einops
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torchvision.models import resnet34
+from torchvision.models import ResNet34_Weights, resnet34
 
 from . import DBHead
 
@@ -76,7 +76,7 @@ class double_conv_up(nn.Module):
 class TextDetection(nn.Module):
     def __init__(self, pretrained=None):
         super(TextDetection, self).__init__()
-        self.backbone = resnet34(pretrained=True if pretrained else False)
+        self.backbone = resnet34(weights=ResNet34_Weights.IMAGENET1K_V1 if pretrained else None)
 
         self.conv_db = DBHead.DBHead(64, 0)
 
