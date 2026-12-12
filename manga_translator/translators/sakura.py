@@ -18,7 +18,9 @@ class SakuraDict():
     def __init__(self, path: str, logger: logging.Logger) -> None:
         self.logger = logger
         self.dict_str = ""
-        self.path = path
+        self.path = path if path and str(path).strip() else ""
+        if not self.path:
+            return
         if not os.path.exists(path):
             self.logger.warning(f"字典文件不存在: {path}")
             return
@@ -167,7 +169,7 @@ class SakuraDict():
         获取字典内容。
         """
         if self.dict_str == "":
-            if not os.path.exists(self.path):
+            if not self.path or not os.path.exists(self.path):
                 return ""
             try:
                 self.dict_str = self.get_dict_from_file(self.path)
@@ -519,17 +521,26 @@ class SakuraTranslator(CommonTranslator):
                 return await self._split_and_translate(queries, budget)
 
         lines = self._split_text(response)
-        # Sakura v2 sometimes converts every prompt wrapper from 「…」 to “…”
-        # Only unwrap a uniform response with corroborating unquoted sources.
-        if len(lines) >= 2 and all(
-            len(line) > 2 and line.startswith('“') and line.endswith('”')
-            and '“' not in line[1:-1] and '”' not in line[1:-1]
-            for line in lines
-        ):
-            if all(q.startswith('「') and q.endswith('」')
-                   and not re.search(r'[「」『』“”"＂‘’【】]', q[1:-1]) for q in queries):
-                return [line[1:-1] for line in lines]
-        return lines
+        return self._unwrap_response_batch(queries, lines)
+
+    @staticmethod
+    def _unwrap_response_batch(queries: List[str], lines: List[str]) -> List[str]:
+        """Remove one uniform model wrapper only when source quotations survive."""
+        if len(lines) < 2 or len(lines) != len(queries):
+            return lines
+        has_plain = False
+        for query, line in zip(queries, lines):
+            if not (query.startswith('「') and query.endswith('」')):
+                return lines
+            source = query[1:-1]
+            if not re.search(r'[「」『』“”"＂‘’【】]', source):
+                has_plain = True
+                if not re.fullmatch(r'“[^“”]+”', line):
+                    return lines
+            elif not (re.fullmatch(r'「[^「」『』“”"＂‘’【】]+」', source)
+                      and re.fullmatch(r'““[^“”]+””', line)):
+                return lines
+        return [line[1:-1] for line in lines] if has_plain else lines
 
     def _detect_repeats(self, text: str, threshold: int = _REPEAT_DETECT_THRESHOLD) -> bool:
         """

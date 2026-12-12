@@ -9,8 +9,24 @@ import httpx
 import openai
 from openai.types.chat import ChatCompletion
 
-from manga_translator.translators.sakura import SakuraTranslator, _QualityRequestBudget
+from manga_translator.translators.sakura import SakuraDict, SakuraTranslator, _QualityRequestBudget
 from manga_translator.utils import Context
+
+
+@pytest.mark.parametrize('path', ['', '   ', None])
+def test_unconfigured_dictionary_is_silent(path, caplog):
+    dictionary = SakuraDict(path, logging.getLogger(__name__))
+    assert dictionary.get_dict_str() == ''
+    assert not caplog.records
+
+
+def test_missing_dictionary_warns_and_can_be_loaded_later(tmp_path, caplog):
+    path = tmp_path / 'sakura.txt'
+    dictionary = SakuraDict(str(path), logging.getLogger(__name__))
+    assert dictionary.get_dict_str() == ''
+    assert len(caplog.records) == 1 and str(path) in caplog.text
+    path.write_text('冬->冬天', encoding='utf8')
+    assert dictionary.get_dict_str() == '冬->冬天'
 
 
 def _make_translator() -> SakuraTranslator:
@@ -29,6 +45,10 @@ def _make_translator() -> SakuraTranslator:
 
 @pytest.mark.parametrize('source, reply, expected', [
     (['神の手…', '正直…'], '“神之手……”\n“说实话……”', ['神之手……', '说实话……']),
+    (['あの…', '「大丈夫だから」'], '“那个……”\n““没事的。””', ['那个……', '“没事的。”']),
+    (['「春」', '「秋」'], '““春””\n““秋””', ['““春””', '““秋””']),
+    (['あの…', '「大丈夫だから」'], '“那个……”\n““没事的。”', ['“那个……”', '““没事的。”']),
+    (['あの…', '題は「春」'], '“那个……”\n““春””', ['“那个……”', '““春””']),
     (['神の手…'], '“神之手……”', ['“神之手……”']),
     (['「神の手」', '正直…'], '“神之手”\n“说实话……”', ['“神之手”', '“说实话……”']),
     (['神の手…', '正直…'], '“神之手……”\n「说实话……」', ['“神之手……”', '说实话……']),
