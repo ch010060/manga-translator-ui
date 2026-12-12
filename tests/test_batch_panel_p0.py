@@ -32,7 +32,13 @@ result=book/'result'; result.mkdir(exist_ok=True)
 def save(name):
     Image.new('RGB',(8,8),(23,45,67)).save(result/name)
 if mode in ('tree','orphan'):
-    child_code = "import subprocess,sys,time,json,os; from pathlib import Path; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); Path(sys.argv[1]).write_text(json.dumps([os.getpid(),p.pid])); time.sleep(60)"
+    # The parent treats file existence as readiness. Publish only complete JSON.
+    child_code = (
+        "import subprocess,sys,time,json,os; from pathlib import Path; "
+        "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); "
+        "target=Path(sys.argv[1]); tmp=target.with_suffix('.tmp'); "
+        "tmp.write_text(json.dumps([os.getpid(),p.pid])); tmp.replace(target); time.sleep(60)"
+    )
     p=subprocess.Popen([sys.executable,'-c',child_code,str(book/'descendants.json')])
     if mode=='orphan':
         while not (book/'descendants.json').exists(): time.sleep(.01)

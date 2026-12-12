@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.bmp', '.webp', '.avif'}
@@ -40,7 +41,11 @@ def output_snapshot(outputs):
     return result
 
 
-def validate_outputs(outputs, baseline=None):
+def validate_gui_outputs(outputs, baseline=None):
+    return validate_outputs(outputs, baseline, workers=8)
+
+
+def validate_outputs(outputs, baseline=None, *, workers=1):
     """Validate mapped images at terminal/skip boundaries, not during polling.
 
     Compatibility basis: local._should_skip_existing_cli_file uses the path from
@@ -60,16 +65,13 @@ def validate_outputs(outputs, baseline=None):
     test_C10_changed_during_validation in tests/test_batch_panel_p0.py.
     """
     from PIL import Image
-    valid = 0
-    errors = []
-    for path in outputs:
+
+    def check(path):
         before = output_snapshot((path,)).get(path)
         if before is None:
-            errors.append(f'{path.name}: missing or empty')
-            continue
+            return f'{path.name}: missing or empty'
         if baseline is not None and before == baseline.get(path):
-            errors.append(f'{path.name}: unchanged from before overwrite run')
-            continue
+            return f'{path.name}: unchanged from before overwrite run'
         try:
             with Image.open(path) as image:
                 image.verify()
@@ -77,10 +79,18 @@ def validate_outputs(outputs, baseline=None):
                 image.load()
             if output_snapshot((path,)).get(path) != before:
                 raise ValueError('file changed during validation')
-            valid += 1
         except Exception as exc:
-            errors.append(f'{path.name}: invalid/incomplete image ({exc})')
-    return valid, errors
+            return f'{path.name}: invalid/incomplete image ({exc})'
+        return None
+
+    paths = tuple(outputs)
+    if workers > 1 and len(paths) >= 4:
+        # map keeps errors in page order even if decoding finishes out of order.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            errors = list(filter(None, pool.map(check, paths)))
+    else:
+        errors = list(filter(None, map(check, paths)))
+    return len(paths) - len(errors), errors
 
 
 class WindowsJob:

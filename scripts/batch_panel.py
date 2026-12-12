@@ -29,7 +29,7 @@ from PyQt6.QtWidgets import (
 )
 
 import headless_batch_by_first_level_dirs as batch
-from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, source_images, validate_outputs
+from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, source_images, validate_gui_outputs as validate_outputs
 from batch_retry import pending_pages
 from batch_output_cleanup import archived_outputs, cleanup_completed_book, has_archive_record
 
