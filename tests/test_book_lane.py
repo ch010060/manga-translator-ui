@@ -3,6 +3,7 @@ import asyncio
 import os
 import json
 import io
+import logging
 import types
 import unittest
 from pathlib import Path
@@ -10,6 +11,21 @@ from unittest import mock
 import pytest
 
 from manga_translator.mode import local
+
+
+@pytest.fixture(autouse=True)
+def isolate_cli_logging(monkeypatch):
+    # translate_files runs in-process here. CLI startup would otherwise install
+    # application filters on pytest's shared capture handlers for later tests.
+    monkeypatch.setattr('manga_translator.utils.init_logging', lambda: None)
+    monkeypatch.setattr('manga_translator.utils.set_log_level', lambda level: None)
+    logger = logging.getLogger('manga_translator')
+    monkeypatch.setattr(logger, 'handlers', [logging.StreamHandler(io.StringIO())])
+    old_level = logger.level
+    try:
+        yield
+    finally:
+        logger.setLevel(old_level)
 
 
 @pytest.mark.parametrize('warnings', [0, 1, None])

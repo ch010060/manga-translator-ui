@@ -36,7 +36,8 @@ if mode != 'no_receipt':
     skipped = len(mapping) if mode == 'skipped' else 0
     receipt = dict(event='book_done', book=str(book), error=None, interrupted=None,
                    success=len(mapping)-skipped, failed=0, skipped=skipped, total=len(mapping),
-                   warnings=int(mode == 'warning' and book.name == 'b'))
+                   warnings=int(mode == 'warning' and book.name == 'b'),
+                   warning_pages=[str(book/'001.png')] if mode in ('warning', 'pages_only') and book.name == 'b' else [])
     print('[LANE_EVENT] ' + json.dumps(receipt), flush=True)
 print('saved', flush=True)
 if mode == 'gate' and book.name == 'b':
@@ -235,6 +236,22 @@ class Cases(GuiCleanupTests):
         self.assertEqual(original, (b/'001.png').read_bytes())
         self.assertIn('跳過 1 本', self.window.completion_text)
 
+    def test_warning_pages_override_zero_count_only_for_affected_book(self):
+        a, b = self.book('a'), self.book('b')
+        originals = {p.name: p.read_bytes() for p in b.iterdir()}
+        self.window.cleanup_outputs.setChecked(True)
+        self.launch('pages_only')
+        self.settled()
+        event = self.window.jobs[1]['lane_event']
+        self.assertEqual(event['warnings'], 0)
+        self.assertEqual(event['warning_pages'], [str(b/'001.png')])
+        self.assertNotIn('成品清理跳過', self.window.jobs[1]['tail'])
+        self.assertTrue((b/'result/translation_map.json').is_file())
+        for name, data in originals.items():
+            self.assertEqual((b/name).read_bytes(), data)
+        self.assertFalse((a/'result').exists())
+        self.assertTrue((a/'translation_map.json').is_file())
+
     def test_missing_or_skipped_receipt_never_authorizes_deletion(self):
         self.book()
         self.window.cleanup_outputs.setChecked(True)
@@ -254,9 +271,13 @@ class Cases(GuiCleanupTests):
 
     def test_cleanup_receipt_requires_explicit_complete_counts(self):
         valid = dict(event='book_done', error=None, interrupted=None, success=2,
-                     failed=0, skipped=0, total=2, warnings=0)
+                     failed=0, skipped=0, total=2, warnings=0, warning_pages=[])
         self.assertTrue(panel.Panel.cleanup_receipt_is_safe({'total': 2, 'lane_event': valid}))
         variants = [None, {}, {k: v for k, v in valid.items() if k != 'warnings'},
+                    {k: v for k, v in valid.items() if k != 'warning_pages'},
+                    dict(valid, warnings=1), dict(valid, warning_pages=['001.png']),
+                    dict(valid, warning_pages=None), dict(valid, warning_pages=''),
+                    dict(valid, warning_pages={}), dict(valid, warning_pages=[None]),
                     dict(valid, warnings=False), dict(valid, warnings='0'), dict(valid, failed=1),
                     dict(valid, total=1), dict(valid, success=1, skipped=1),
                     dict(valid, error='failure'), dict(valid, interrupted='memory')]

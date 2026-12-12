@@ -2124,8 +2124,6 @@ class Panel(QMainWindow):
                 if (job['status'] == '已完成' and not job.get('error') and not job.get('archive_protected')
                         and self.cleanup_receipt_is_safe(job) and not job.get('stop_reason')):
                     targets.append((index, job['book'], tuple(job['outputs'])))
-                else:
-                    self.job_message(job, '成品清理跳過：缺少明確的全頁無警告完成回報、含翻譯警告、未成功或已清理')
             self.archive_skipped = len(self.run_jobs) - len(targets)
             if targets:
                 self.archive_progress = f'準備清理 {len(targets)} 本成功作品'
@@ -2170,6 +2168,7 @@ class Panel(QMainWindow):
         return (all(type(event.get(key)) is int for key in counts)
                 and event['total'] == event['success'] == job['total'] > 0
                 and event['failed'] == event['skipped'] == event['warnings'] == 0
+                and event.get('warning_pages') == []
                 and 'error' in event and event['error'] is None and not event.get('interrupted'))
 
     def archive_status(self, text):
@@ -2306,7 +2305,8 @@ class Panel(QMainWindow):
         if item.data(ROW_TINT_ROLE) != tint_key:
             item.setData(ROW_TINT_ROLE, tint_key)
             self.table.viewport().update()
-        item.setToolTip('\n'.join((job.get('lane_event') or {}).get('warning_pages', [])))
+        pages = (job.get('lane_event') or {}).get('warning_pages')
+        item.setToolTip('\n'.join(p for p in pages if isinstance(p, str)) if isinstance(pages, list) else '')
         done, total = min(job['done'], job['total']), job['total']
         progress = self.table.item(row, 2)
         value = (done, total, status)
