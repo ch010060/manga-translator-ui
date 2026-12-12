@@ -29,9 +29,9 @@ class ConcurrentPipeline:
     流水线并发处理器 - 真正的并行架构
     
     4个独立线程，每个拥有自己的事件循环，互不阻塞：
-    1. 检测+OCR线程 → 完成后放入翻译队列和修复队列
+    1. 检测+OCR线程 → 完成后放入翻译队列
     2. 翻译线程 → 批量处理翻译队列（HTTP 请求不会被 GPU 操作阻塞）
-    3. 修复线程 → 处理修复队列（GPU 推理不会阻塞翻译）
+    3. 修复线程 → 仅处理翻译完成的图片，可与下一批翻译并行
     4. 渲染线程 → 翻译+修复完成后渲染出图
     
     batch_size 控制翻译批量大小（一次翻译多少张图片），
@@ -68,17 +68,12 @@ class ConcurrentPipeline:
         # 结果存储 {image_name: ctx}
         # 使用线程锁保护共享数据
         self._lock = threading.Lock()
-        self.translation_done = {}  # 翻译完成的ctx（包含翻译后的text_regions）
-        self.inpaint_done = {}      # 修复完成的ctx（包含img_inpainted）
-        self.pending_redo = set()   # 翻译过滤后需要重做修复的图片名（用于协调入渲染队列的时机）
-        
         # 存储基础ctx（检测+OCR的结果），供翻译和修复使用
         self.base_contexts = {}     # {image_name: ctx}
         
         # 控制标志
         self.stop_workers = False
         self.detection_ocr_done = False  # 检测+OCR是否全部完成
-        self.translation_thread_done = False  # 翻译线程是否已结束（不会再投递 redo 修复任务）
         self.has_critical_error = False  # 是否发生严重错误
         self.critical_error_msg = None   # 严重错误信息
         self.critical_error_exception = None  # 原始异常对象
@@ -248,7 +243,7 @@ class ConcurrentPipeline:
     def _detection_ocr_thread(self, file_paths: List[str], configs: List):
         """
         检测+OCR工作线程（在独立线程中运行）
-        完成后将上下文放入翻译队列和修复队列
+        完成后将上下文放入翻译队列
         """
         self._emit_status("[检测+OCR] 线程启动")
         try:
@@ -356,21 +351,14 @@ class ConcurrentPipeline:
                     with self._lock:
                         self.base_contexts[ctx.image_name] = ctx
                     
-                    # 放入翻译队列和修复队列
                     if ctx.text_regions:
-                        # 保存原始 regions 引用集合,供翻译过滤后做差异检测
-                        ctx._initial_region_ids = {id(r) for r in ctx.text_regions}
                         self._check_cancelled_or_raise("检测+OCR", f"提交 {os.path.basename(ctx.image_name)}")
                         if self.stop_workers:
                             raise PipelineAbortError("并发流水线已停止")
-                        self.inpaint_queue.put((ctx.image_name, config, False))
                         self._enqueue_translation_task(ctx.image_name, config)
-                        logger.info(f"[检测+OCR] {ctx.image_name} 已加入翻译队列和修复队列 (翻译队列大小: {self.translation_queue.qsize()})")
+                        logger.info(f"[检测+OCR] {ctx.image_name} 已加入翻译队列 (翻译队列大小: {self.translation_queue.qsize()})")
                     else:
                         # 无文本，直接标记完成并放入渲染队列
-                        with self._lock:
-                            self.translation_done[ctx.image_name] = []
-                            self.inpaint_done[ctx.image_name] = True
                         ctx.text_regions = []
                         self.render_queue.put((ctx, config))
                         logger.debug(f"[检测+OCR] {ctx.image_name} 无文本，直接进入渲染队列")
@@ -401,8 +389,6 @@ class ConcurrentPipeline:
 
                     with self._lock:
                         self.base_contexts[failed_ctx.image_name] = failed_ctx
-                        self.translation_done[failed_ctx.image_name] = []
-                        self.inpaint_done[failed_ctx.image_name] = True
 
                     self.stats['detection_ocr'] += 1
                     self._emit_status(f"[检测+OCR] 跳过失败文件 {idx+1}/{self.total_images}: {os.path.basename(file_path)}")
@@ -508,7 +494,6 @@ class ConcurrentPipeline:
         except PipelineAbortError:
             self.stop_workers = True
         finally:
-            self.translation_thread_done = True
             self.inpaint_queue.put(None)
             logger.info("[翻译线程] 停止")
     
@@ -521,57 +506,16 @@ class ConcurrentPipeline:
         
         try:
             self._check_cancelled_or_raise("翻译", f"批量翻译 {len(batch)} 张图片")
-            # 直接调用翻译（已经在独立线程的事件循环中）
+            initial = {ctx.image_name: {id(r) for r in ctx.text_regions} for ctx, _ in batch}
             translated_batch = await self.translator._batch_translate_contexts(batch, len(batch))
-            self._check_cancelled_or_raise("翻译", f"批量翻译 {len(batch)} 张图片")
-            
-            self.stats['translation'] += len(batch)
-            # ✅ 发送状态日志
-            self._emit_status(f"[翻译] 批次完成 ({self.stats['translation']}/{self.total_images})")
-            
-            ready_to_render = 0
-            redo_tasks = []  # 锁外推送，避免锁内阻塞 queue.put
-            for ctx, config in translated_batch:
-                # 计算翻译过滤是否剔除了 region（仅对成功翻译的 ctx 适用）
-                has_filtered = False
-                filtered_count = 0
-                if not getattr(ctx, 'translation_error', None):
-                    initial_ids = getattr(ctx, '_initial_region_ids', None)
-                    if initial_ids:
-                        final_ids = {id(r) for r in (ctx.text_regions or [])}
-                        filtered_ids = initial_ids - final_ids
-                        has_filtered = bool(filtered_ids)
-                        filtered_count = len(filtered_ids)
-
-                with self._lock:
-                    self.translation_done[ctx.image_name] = ctx.text_regions
-                    if ctx.image_name in self.base_contexts:
-                        self.base_contexts[ctx.image_name].text_regions = ctx.text_regions
-
-                    if has_filtered:
-                        # 翻译过滤掉了 region，标记待重做。首跑可能还没完成，也可能已完成。
-                        # 修复线程首跑分支会因 pending_redo 存在而跳过入渲染，
-                        # redo 任务被处理时再入渲染队列。
-                        self.pending_redo.add(ctx.image_name)
-                        redo_tasks.append((ctx.image_name, config))
-                        logger.info(f"[翻译] {ctx.image_name} 过滤掉 {filtered_count} 个 region，将触发修复重做")
-                    elif ctx.image_name in self.inpaint_done:
-                        # 无差异 + 修复首跑已完成 → 立即入渲染队列
-                        self.render_queue.put((ctx, config))
-                        ready_to_render += 1
-                        logger.info(f"[翻译] {ctx.image_name} 翻译+修复都完成，立即加入渲染队列")
-
-            # 锁外推送 redo 任务到修复队列
-            for image_name, config in redo_tasks:
-                self.inpaint_queue.put((image_name, config, True))
-
-            if ready_to_render > 0:
-                logger.info(f"[翻译] 批次中 {ready_to_render}/{len(batch)} 张图片立即加入渲染队列")
-            if redo_tasks:
-                logger.info(f"[翻译] 批次中 {len(redo_tasks)}/{len(batch)} 张图片触发了修复重做")
-            if ready_to_render == 0 and not redo_tasks:
-                logger.debug(f"[翻译] 批次中 0/{len(batch)} 张图片完成修复，等待修复完成后加入渲染队列")
-            
+            self._check_cancelled_or_raise("翻译")
+            if len(translated_batch) != len(batch) or {ctx.image_name for ctx, _ in translated_batch} != initial.keys():
+                raise ValueError("翻译批次返回的图片与输入不一致")
+            for ctx, _ in translated_batch:
+                if initial[ctx.image_name] != {id(r) for r in ctx.text_regions or ()}:
+                    ctx.mask = None
+            with self._lock:
+                self.base_contexts.update((ctx.image_name, ctx) for ctx, _ in translated_batch)
         except PipelineAbortError:
             self.stop_workers = True
             raise
@@ -591,23 +535,23 @@ class ConcurrentPipeline:
 
             self.stats['translation'] += len(batch)
             self._emit_status(f"[翻译] 跳过失败批次 ({self.stats['translation']}/{self.total_images})")
-
-            for ctx, config in batch:
-                self.translator._mark_context_failure(ctx, e, stage='translation')
-                self._record_failed_image(ctx.image_name)
-                with self._lock:
-                    self.translation_done[ctx.image_name] = []
-                    if ctx.image_name in self.base_contexts:
-                        self.base_contexts[ctx.image_name].text_regions = []
-                    if self.translator.ignore_errors and ctx.image_name in self.inpaint_done:
-                        self.render_queue.put((ctx, config))
-                ctx.text_regions = []
-
             if not self.translator.ignore_errors:
                 self.has_critical_error = True
                 self.critical_error_msg = f"翻译批次失败: {error_msg}"
                 self.critical_error_exception = e
                 self.stop_workers = True
+                return
+            for ctx, config in batch:
+                self.translator._mark_context_failure(ctx, e, stage='translation')
+                self._record_failed_image(ctx.image_name)
+                ctx.text_regions = []
+                self.render_queue.put((ctx, config))
+            return
+
+        self.stats['translation'] += len(batch)
+        self._emit_status(f"[翻译] 批次完成 ({self.stats['translation']}/{self.total_images})")
+        for item in translated_batch:
+            self.inpaint_queue.put(item)
     
     def _inpaint_thread(self):
         """修复工作线程（在独立线程中运行）"""
@@ -618,180 +562,49 @@ class ConcurrentPipeline:
             self._emit_status(f"[修复] 线程完成 ({self.stats['inpaint']}/{self.total_images})")
     
     async def _inpaint_async(self):
-        """修复的异步实现"""
-        self._check_cancelled_or_raise("修复")
-        
-        logger.info("[修复线程] 启动")
-        
-        inpaint_count = 0
-        
+        """每页只使用翻译过滤后的最终区域修复一次。"""
         try:
             while not self.stop_workers:
-                current_stage = 'inpainting'
-                image_name = None
-                config = None
-                ctx = None
-                is_redo = False
+                self._check_cancelled_or_raise("修复")
                 try:
-                    self._check_cancelled_or_raise("修复", f"已完成 {inpaint_count}/{self.total_images}")
+                    item = self.inpaint_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
 
-                    if self.has_critical_error:
-                        logger.warning(f"[修复] 检测到严重错误，停止修复 (已完成 {inpaint_count}/{self.total_images})")
-                        break
-                    
-                    # 检查是否完成所有任务。
-                    # 翻译线程在投递完所有 redo 任务后才置位 translation_thread_done，
-                    # 因此两者均完成且队列为空时无需额外 sleep 即可安全退出。
-                    if (
-                        self.detection_ocr_done
-                        and self.translation_thread_done
-                        and self.inpaint_queue.empty()
-                    ):
-                        logger.info(f"[修复线程] 所有任务已完成 ({inpaint_count}/{self.total_images})")
-                        break
-                    
-                    # 尝试获取任务
-                    try:
-                        item = self.inpaint_queue.get(timeout=0.05)
-                    except queue.Empty:
-                        if self.has_critical_error:
-                            logger.warning("[修复] 检测到严重错误，停止等待")
-                            break
-                        continue
-                    if item is None:
-                        continue
-                    image_name, config, is_redo = item
-
-                    with self._lock:
-                        ctx = self.base_contexts.get(image_name)
-                    if not ctx:
-                        logger.error(f"[修复] 找不到 {image_name} 的基础上下文")
-                        continue
-
-                    if is_redo:
-                        logger.info(f"[修复] 重做(过滤后): {ctx.image_name} (剩余 regions: {len(ctx.text_regions) if ctx.text_regions else 0})")
-                        # 清除旧 mask 让 _run_mask_refinement 基于过滤后的 regions 重新生成
-                        ctx.mask = None
-                        if not ctx.text_regions:
-                            ctx.img_inpainted = ctx.img_rgb.copy()
-                    else:
-                        logger.info(f"[修复] 处理: {ctx.image_name}")
-
+                ctx, config = item
+                current_stage = 'mask-generation'
+                try:
+                    self._check_cancelled_or_raise("修复")
                     if getattr(ctx, 'translation_error', None):
                         self._record_failed_image(ctx.image_name)
-                        with self._lock:
-                            self.inpaint_done[ctx.image_name] = True
-                            self.pending_redo.discard(ctx.image_name)
-                            if ctx.image_name in self.translation_done:
-                                self.render_queue.put((ctx, config))
-                        if not is_redo:
-                            self.stats['inpaint'] += 1
-                            inpaint_count += 1
-                            self._emit_status(f"[修复] 跳过失败文件 {inpaint_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
-                        continue
-
-                    # Mask refinement
-                    if ctx.mask is None and ctx.text_regions:
-                        current_stage = 'mask-generation'
-                        self._check_cancelled_or_raise("修复", f"处理 {os.path.basename(ctx.image_name)}")
-                        ctx.mask = await self.translator._run_mask_refinement(config, ctx)
-                        self._check_cancelled_or_raise("修复", f"处理 {os.path.basename(ctx.image_name)}")
-
-                    # Inpainting
-                    if ctx.text_regions:
-                        current_stage = 'inpainting'
-                        self._check_cancelled_or_raise("修复", f"处理 {os.path.basename(ctx.image_name)}")
-                        ctx.img_inpainted = await self.translator._run_inpainting(config, ctx)
-                        self._check_cancelled_or_raise("修复", f"处理 {os.path.basename(ctx.image_name)}")
-
-                    if not is_redo:
-                        self.stats['inpaint'] += 1
-                        inpaint_count += 1
-                        self._emit_status(f"[修复] 完成 {inpaint_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
+                    elif not ctx.text_regions:
+                        ctx.mask = None
+                        ctx.img_inpainted = ctx.img_rgb.copy()
                     else:
-                        self._emit_status(f"[修复] 重做完成: {os.path.basename(ctx.image_name)}")
-
-                    # 标记修复完成
-                    with self._lock:
-                        self.inpaint_done[ctx.image_name] = True
-
-                        if is_redo:
-                            # 重做后翻译必已完成，且差异已确认。无条件入渲染队列。
-                            self.pending_redo.discard(ctx.image_name)
-                            render_ctx = self.base_contexts.get(ctx.image_name)
-                            if render_ctx:
-                                # text_regions 此时已是翻译过滤后的版本（翻译线程已写回）
-                                self.render_queue.put((render_ctx, config))
-                                logger.info(f"[修复] {ctx.image_name} 重做完成，加入渲染队列")
-                            else:
-                                logger.error(f"[修复] 找不到 {ctx.image_name} 的基础上下文")
-                        elif ctx.image_name in self.pending_redo:
-                            # 翻译已确认有过滤，正在等 redo 任务被处理，首跑完成不入队
-                            logger.info(f"[修复] {ctx.image_name} 首跑完成，等待重做")
-                        elif ctx.image_name in self.translation_done:
-                            # 翻译已完成且无 region 被过滤，加入渲染队列
-                            render_ctx = self.base_contexts.get(ctx.image_name)
-                            if render_ctx:
-                                translated_regions = self.translation_done.get(ctx.image_name)
-                                if isinstance(translated_regions, (list, tuple)):
-                                    render_ctx.text_regions = translated_regions
-                                elif translated_regions:
-                                    logger.warning(f"[修复] {ctx.image_name} 的翻译结果类型异常: {type(translated_regions)}, 使用空列表")
-                                    render_ctx.text_regions = []
-                                else:
-                                    render_ctx.text_regions = []
-                                self.render_queue.put((render_ctx, config))
-                                logger.info(f"[修复] {ctx.image_name} 翻译+修复都完成，加入渲染队列")
-                            else:
-                                logger.error(f"[修复] 找不到 {ctx.image_name} 的基础上下文")
-                    
+                        if ctx.mask is None:
+                            ctx.mask = await self.translator._run_mask_refinement(config, ctx)
+                            self._check_cancelled_or_raise("修复")
+                        current_stage = 'inpainting'
+                        ctx.img_inpainted = await self.translator._run_inpainting(config, ctx)
+                        self._check_cancelled_or_raise("修复")
                 except Exception as e:
-                    try:
-                        error_msg = str(e)
-                    except Exception:
-                        error_msg = f"无法获取异常信息 (异常类型: {type(e).__name__})"
-                    
-                    logger.error(f"[修复线程] 错误: {error_msg}")
-                    logger.error(traceback.format_exc())
+                    logger.exception("[修复] 处理失败: %s", ctx.image_name)
                     if not self.translator.ignore_errors:
                         self.has_critical_error = True
-                        self.critical_error_msg = f"修复线程错误: {error_msg}"
+                        self.critical_error_msg = f"修复线程错误: {e}"
                         self.critical_error_exception = e
                         self.stop_workers = True
                         break
-
-                    if ctx is None:
-                        ctx = Context()
-                        ctx.image_name = image_name
-                        ctx.config = config
                     ctx = self.translator._mark_context_failure(ctx, e, stage=current_stage)
                     self._record_failed_image(ctx.image_name)
                     ctx.text_regions = []
 
-                    with self._lock:
-                        self.inpaint_done[ctx.image_name] = True
-                        if ctx.image_name in self.base_contexts:
-                            self.base_contexts[ctx.image_name] = ctx
-                        if is_redo:
-                            # redo 失败：清除 pending_redo，直接推渲染队列
-                            self.pending_redo.discard(ctx.image_name)
-                            self.render_queue.put((ctx, config))
-                        else:
-                            # 首跑失败：若已被翻译标为待重做，则让 redo 任务统一推渲染
-                            if (ctx.image_name not in self.pending_redo
-                                    and ctx.image_name in self.translation_done):
-                                self.render_queue.put((ctx, config))
-
-                    if not is_redo:
-                        self.stats['inpaint'] += 1
-                        inpaint_count += 1
-                        self._emit_status(f"[修复] 跳过失败文件 {inpaint_count}/{self.total_images}: {os.path.basename(ctx.image_name)}")
-                    else:
-                        self._emit_status(f"[修复] 重做失败: {os.path.basename(ctx.image_name)}")
-                    continue
-                except PipelineAbortError:
-                    logger.info("[修复] 因内部停止信号结束")
-                    break
+                self.stats['inpaint'] += 1
+                status = "跳过失败文件" if getattr(ctx, 'translation_error', None) else "完成"
+                self._emit_status(f"[修复] {status} {self.stats['inpaint']}/{self.total_images}: {os.path.basename(ctx.image_name)}")
+                self.render_queue.put((ctx, config))
         except PipelineAbortError:
             self.stop_workers = True
         except asyncio.CancelledError:
@@ -1037,13 +850,9 @@ class ConcurrentPipeline:
         # 重置统计
         for key in self.stats:
             self.stats[key] = 0
-        self.translation_done.clear()
-        self.inpaint_done.clear()
-        self.pending_redo.clear()
         self.base_contexts.clear()
         self.failed_images.clear()
         self.detection_ocr_done = False
-        self.translation_thread_done = False
         self.stop_workers = False
         self.has_critical_error = False
         self.critical_error_msg = None
@@ -1097,12 +906,11 @@ class ConcurrentPipeline:
                         pass
                     last_rendered = current_rendered
                 
-                if len(not_done) == 0:
+                # 即使所有线程同时结束，也要传播最后一个任务的取消或异常。
+                for future in done:
+                    future.result()
+                if not not_done:
                     break
-                # 检查是否有异常
-                for f in done:
-                    if f.exception():
-                        raise f.exception()
                 # 让出控制权，检查取消
                 await asyncio.sleep(0)
                 
