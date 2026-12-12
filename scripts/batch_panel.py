@@ -29,7 +29,8 @@ from PyQt6.QtWidgets import (
 )
 
 import headless_batch_by_first_level_dirs as batch
-from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, validate_outputs
+from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, source_images, validate_outputs
+from batch_retry import pending_pages
 from batch_output_cleanup import archived_outputs, cleanup_completed_book, has_archive_record
 
 
@@ -683,6 +684,23 @@ class TitleBar(QWidget):
 
     def mouseDoubleClickEvent(self, event):
         self.toggle_maximized()
+
+
+def retry_outputs(book, outputs):
+    pending = pending_pages(book / 'result')
+    if not pending:
+        return set()
+    sources = source_images(book)
+    if len(sources) != len(outputs) or not pending.issubset(p.name for p in sources):
+        raise ValueError(f'{book.name} 的待重翻清單與原圖不符')
+    return {out for src, out in zip(sources, outputs) if src.name in pending}
+
+
+def validation_baseline(job, force):
+    baseline = job.get('baseline', {})
+    if force:
+        return baseline
+    return {p: baseline[p] for p in job.get('retry_outputs', ()) if p in baseline}
 
 
 class Panel(QMainWindow):
@@ -1550,7 +1568,11 @@ class Panel(QMainWindow):
                         outputs, done, archive_error = (), 0, str(exc)
                 else:
                     outputs = expected_outputs(book, output_format)
-                    done, validation_errors = validate_outputs(outputs)
+                    try:
+                        retry = retry_outputs(book, outputs)
+                        done, _ = validate_outputs(p for p in outputs if p not in retry)
+                    except (OSError, ValueError) as exc:
+                        protected, done, archive_error = True, 0, str(exc)
                 row = self.table.rowCount()
                 self.table.insertRow(row)
                 for col, text in ((0, book.name), (1, '待處理'), (3, '--:--')):
@@ -1593,10 +1615,11 @@ class Panel(QMainWindow):
             return
         self.check_backend(launch=True)
 
-    def reset_job(self, job, outputs, selected):
+    def reset_job(self, job, outputs, selected, retry=frozenset()):
         if job.get('process') is not None or job.get('guard') is not None or job.get('cleanup') is not None:
             raise RuntimeError('Cannot reset an owned/unverified process')
-        valid, _ = validate_outputs(outputs)
+        valid, _ = validate_outputs(p for p in outputs if p not in retry)
+        job['retry_outputs'] = retry
         job.update(outputs=outputs, total=len(outputs), selected=selected, initial_valid=valid,
                    initial_snapshot=output_snapshot(outputs), available=valid, done=valid,
                    start=None, end=None, complete=None, exit_code=None, exit_status=None,
@@ -1637,6 +1660,7 @@ class Panel(QMainWindow):
             QMessageBox.information(self, '尚未選擇書籍', '請先勾選要翻譯的書籍。')
             self.cancel_pending_start()
             return
+        selected_ids = {id(job) for job in selected}
         try:
             batch.load_config_dict(Path(self.config.text()))
             if not Path(self.config.text()).is_file():
@@ -1644,6 +1668,8 @@ class Panel(QMainWindow):
             output_format = (batch.load_config_dict(Path(self.config.text())).get('cli') or {}).get('format')
             output_sets = [job['outputs'] if job.get('archive_protected') else expected_outputs(job['book'], output_format)
                            for job in self.jobs]
+            retries = [retry_outputs(job['book'], outputs) if id(job) in selected_ids else set()
+                       for job, outputs in zip(self.jobs, output_sets)]
         except Exception as exc:
             QMessageBox.warning(self, '設定檔錯誤', str(exc))
             self.cancel_pending_start()
@@ -1663,9 +1689,8 @@ class Panel(QMainWindow):
         self.lane_memory_streak = 0
         self.lanes_launched = 0
         self.stats.setStyleSheet('')
-        selected_ids = {id(job) for job in selected}
-        for job, outputs in zip(self.jobs, output_sets):
-            self.reset_job(job, outputs, id(job) in selected_ids)
+        for job, outputs, retry in zip(self.jobs, output_sets, retries):
+            self.reset_job(job, outputs, id(job) in selected_ids, retry)
         self.run_jobs = tuple(job for job in self.jobs if job['selected'])
         initial_pending = sum(1 for job in self.run_jobs if job['status'] == '待處理')
         self.run_process_limit, self.run_lane_slots = self.resolve_lane_plan(initial_pending)
@@ -1772,6 +1797,7 @@ class Panel(QMainWindow):
             env = QProcessEnvironment.systemEnvironment()
             env.insert('PYTHONUNBUFFERED', '1')
             env.insert('PYTHONIOENCODING', 'utf-8')
+            env.insert('MANGA_BATCH_RETRY', '1')
             process.setProcessEnvironment(env)
             command = batch.build_local_command(Path(sys.executable), job['book'], self.options)
             if lane_books:
@@ -1874,7 +1900,7 @@ class Panel(QMainWindow):
                     if (leader.get('lane') and not event.get('error') and not event.get('failed')
                             and not event.get('interrupted')):
                         done, errors = validate_outputs(
-                            member['outputs'], member.get('baseline') if self.options.force else None)
+                            member['outputs'], validation_baseline(member, self.options.force))
                         if not errors:
                             member.update(status='已完成', done=done, available=done,
                                           end=time.monotonic(), error=None)
@@ -1963,7 +1989,7 @@ class Panel(QMainWindow):
             self.finalize_lane(job['lane'])
             return
         job['done'], errors = validate_outputs(
-            job['outputs'], job.get('baseline') if self.options.force else None)
+            job['outputs'], validation_baseline(job, self.options.force))
         if job.get('stop_reason'):
             job['status'] = job['stop_reason']
         elif job.get('exit_code') != 0 or job.get('exit_status') == QProcess.ExitStatus.CrashExit:
@@ -2002,7 +2028,7 @@ class Panel(QMainWindow):
         memory_exit = (leader.get('lane_exit') or {}).get('reason') == 'memory'
         for job in lane:
             job['done'], errors = validate_outputs(
-                job['outputs'], job.get('baseline') if self.options.force else None)
+                job['outputs'], validation_baseline(job, self.options.force))
             event = job.get('lane_event') or {}
             ok_event = bool(event) and not event.get('error') and not event.get('failed')
             requeue = False
@@ -2165,11 +2191,21 @@ class Panel(QMainWindow):
         if not isinstance(event, dict) or event.get('event') != 'book_done':
             return False
         counts = ('success', 'failed', 'skipped', 'total', 'warnings')
-        return (all(type(event.get(key)) is int for key in counts)
-                and event['total'] == event['success'] == job['total'] > 0
-                and event['failed'] == event['skipped'] == event['warnings'] == 0
+        if not (all(type(event.get(key)) is int for key in counts)
+                and event['total'] == job['total'] > 0
+                and event['failed'] == event['warnings'] == 0
                 and event.get('warning_pages') == []
-                and 'error' in event and event['error'] is None and not event.get('interrupted'))
+                and event.get('error', True) is None and not event.get('interrupted')):
+            return False
+        if event['skipped'] == 0:
+            return event['success'] == job['total']
+        # Only a warning retry may reuse already validated, unchanged pages.
+        retry = job.get('retry_outputs')
+        if (not retry or event['skipped'] != job['initial_valid']
+                or event['success'] + event['skipped'] != job['total']):
+            return False
+        reused = {p: sig for p, sig in job['initial_snapshot'].items() if p not in retry}
+        return len(reused) == event['skipped'] and output_snapshot(reused) == reused
 
     def archive_status(self, text):
         self.archive_progress = text
@@ -2246,8 +2282,8 @@ class Panel(QMainWindow):
                     job['last'] = now
                 job['snapshot'] = snapshot
                 job['available'] = len(snapshot)
-                done = (sum(signature != job['baseline'].get(path) for path, signature in snapshot.items())
-                        if self.options.force else len(snapshot))
+                baseline = validation_baseline(job, self.options.force)
+                done = sum(signature != baseline.get(path) for path, signature in snapshot.items())
                 job['done'] = done
                 if job.get('lane_waiting') or job.get('lane_event'):
                     pass  # not started yet / already reported: the lane's current book carries the clocks

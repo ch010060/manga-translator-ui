@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path, PureWindowsPath
 
 from batch_job_runtime import IMAGE_EXTENSIONS, validate_outputs
+from batch_retry import pending_pages
 
 
 def _check(path):
@@ -126,6 +127,8 @@ def cleanup_completed_book(book, expected):
     if has_archive_record(book):
         raise ValueError('作品已有清理紀錄／暫存，不重複覆蓋')
     result = book / 'result'
+    if pending_pages(result):
+        raise ValueError('作品仍有待重翻頁面')
     mapping = result / 'translation_map.json'
     names, sources = _map_names(mapping)
     outputs, originals = _images(result), _images(book)

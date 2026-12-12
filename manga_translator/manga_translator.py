@@ -7,6 +7,7 @@ import sys
 import time
 import traceback
 import unicodedata
+from pathlib import Path
 from typing import Any, List, Optional
 
 import cv2
@@ -612,6 +613,7 @@ class MangaTranslator:
         overwrite: bool = True,
         mode_label: str = "BATCH",
         source_image: Optional[Image.Image] = None,
+        atomic: bool = False,
     ) -> Optional[bool]:
         """
         保存翻译后的图片到指定路径
@@ -631,12 +633,16 @@ class MangaTranslator:
             return None
         
         try:
-            save_pil_image(
-                image,
-                output_path,
-                source_image=source_image,
-                quality=self.save_quality,
-            )
+            if atomic:
+                from scripts.batch_retry import staged_file
+                with staged_file(Path(output_path)) as tmp:
+                    save_pil_image(image, str(tmp), source_image=source_image, quality=self.save_quality)
+                    with Image.open(tmp) as saved:
+                        saved.load()
+                        if saved.size != image.size:
+                            raise ValueError("Unexpected retry image dimensions")
+            else:
+                save_pil_image(image, output_path, source_image=source_image, quality=self.save_quality)
             logger.info(f"  -> ✅ [{mode_label}] Saved successfully: {os.path.basename(output_path)}")
             
             # 更新翻译映射表
@@ -665,13 +671,26 @@ class MangaTranslator:
         try:
             overwrite = save_info.get('overwrite', True)
             final_output_path = self._calculate_output_path(ctx.image_name, save_info)
+            retry = False
+            if os.environ.get('MANGA_BATCH_RETRY') == '1':
+                from scripts.batch_retry import pending_pages, set_pending
+                directory = Path(final_output_path).parent
+                name = Path(ctx.image_name).name
+                retry = name in pending_pages(directory)
+                if retry and (ctx.translation_error or not ctx.retry_translation_attempted):
+                    raise ValueError(f"待重翻頁面沒有完成文字翻譯: {name}")
+                # Persist before publishing a warned image, even if the worker
+                # is interrupted before it can send the book_done receipt.
+                if ctx.translation_warning:
+                    set_pending(directory, name, True)
             success = self._save_translated_image(
                 ctx.result,
                 final_output_path,
                 ctx.image_name,
-                overwrite,
+                overwrite or retry,
                 mode_label,
                 source_image=ctx.input,
+                atomic=retry,
             )
             
             if success is None:
@@ -679,6 +698,8 @@ class MangaTranslator:
                 ctx.skipped = True
                 ctx.skip_reason = 'existing_output_race'
             elif success:
+                if retry and not ctx.translation_warning and not ctx.translation_error:
+                    set_pending(directory, name, False)
                 ctx.success = True
             else:
                 self._mark_context_failure(
@@ -4590,6 +4611,9 @@ class MangaTranslator:
                         batch_index=0,  # 批量处理时第一张图的批次索引为0
                         batch_original_texts=batch_original_texts
                     )
+                    if len(translated_texts) == len(all_texts):
+                        for page_idx, _ in batch_text_mapping:
+                            batch[page_idx][0].retry_translation_attempted = True
                     if getattr(merged_ctx, 'translation_warning', None):
                         for page_ctx, _ in batch:
                             if page_ctx.text_regions:
