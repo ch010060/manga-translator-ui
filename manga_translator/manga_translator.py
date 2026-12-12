@@ -677,6 +677,8 @@ class MangaTranslator:
                 directory = Path(final_output_path).parent
                 name = Path(ctx.image_name).name
                 retry = name in pending_pages(directory)
+                if retry and ctx.translation_warning and Path(final_output_path).exists():
+                    raise ValueError(f"重翻仍有警告，保留既有成品: {name}")
                 if retry and (ctx.translation_error or not ctx.retry_translation_attempted):
                     raise ValueError(f"待重翻頁面沒有完成文字翻譯: {name}")
                 # Persist before publishing a warned image, even if the worker

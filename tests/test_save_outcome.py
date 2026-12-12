@@ -63,7 +63,11 @@ def test_gui_retry_persists_until_valid_replacement(tmp_path, monkeypatch):
     original = output.read_bytes()
     assert pending_pages(result) == {source.name}
     assert not _should_skip_existing_cli_file(str(source), {}, backend, info)[0]
-    assert save('still warned')
+    with patch.object(backend, '_save_translated_image') as publish:
+        assert not save('still warned')
+        publish.assert_not_called()
+    assert output.read_bytes() == original
+    assert pending_pages(result) == {source.name}
     assert not save(attempted=False)
     with patch('manga_translator.manga_translator.save_pil_image',
                side_effect=lambda image, path, **kw: Path(path).write_bytes(b'broken')):
