@@ -518,7 +518,18 @@ class SakuraTranslator(CommonTranslator):
                 self.logger.warning('原文与译文行数不匹配，拆批重新翻译。')
                 return await self._split_and_translate(queries, budget)
 
-        return self._split_text(response)
+        lines = self._split_text(response)
+        # Sakura v2 sometimes converts every prompt wrapper from 「…」 to “…”
+        # Only unwrap a uniform response with corroborating unquoted sources.
+        if len(lines) >= 2 and all(
+            len(line) > 2 and line.startswith('“') and line.endswith('”')
+            and '“' not in line[1:-1] and '”' not in line[1:-1]
+            for line in lines
+        ):
+            if all(q.startswith('「') and q.endswith('」')
+                   and not re.search(r'[「」『』“”"＂‘’【】]', q[1:-1]) for q in queries):
+                return [line[1:-1] for line in lines]
+        return lines
 
     def _detect_repeats(self, text: str, threshold: int = _REPEAT_DETECT_THRESHOLD) -> bool:
         """

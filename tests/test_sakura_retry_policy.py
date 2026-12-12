@@ -27,6 +27,20 @@ def _make_translator() -> SakuraTranslator:
     return translator
 
 
+@pytest.mark.parametrize('source, reply, expected', [
+    (['神の手…', '正直…'], '“神之手……”\n“说实话……”', ['神之手……', '说实话……']),
+    (['神の手…'], '“神之手……”', ['“神之手……”']),
+    (['「神の手」', '正直…'], '“神之手”\n“说实话……”', ['“神之手”', '“说实话……”']),
+    (['神の手…', '正直…'], '“神之手……”\n「说实话……」', ['“神之手……”', '说实话……']),
+    (['神の手…', '正直…'], '“神”与“手”\n“说实话……”', ['“神”与“手”', '“说实话……”']),
+])
+def test_response_quote_wrappers(source, reply, expected):
+    translator = _make_translator()
+    translator._handle_translation_request = AsyncMock(return_value=reply)
+    assert asyncio.run(translator._translate('JPN', 'CHS', source)) == expected
+    translator._handle_translation_request.assert_awaited_once()
+
+
 def test_repeat_count_reports_max_below_threshold():
     translator = _make_translator()
     assert translator._get_repeat_count("あ" * 15, 20) == 15
