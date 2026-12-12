@@ -13,6 +13,17 @@ from manga_translator.mode.local import _should_skip_existing_cli_file
 from scripts.batch_retry import pending_pages, set_pending
 
 
+@pytest.mark.parametrize('count', [1, 2, 3])
+def test_batch_retry_requires_complete_reply_for_mapped_pages(count):
+    blank, page, merged = Context(), Context(), Context()
+    merged.translation_warning = 'fallback'
+    MangaTranslator._record_batch_retry_attempt(
+        [(blank, None), (page, None)], [(1, 0), (1, 1)], ['ok'] * count, merged)
+    assert not blank.retry_translation_attempted and not blank.translation_warning
+    assert bool(page.retry_translation_attempted) == (count == 2)
+    assert 'fallback' in page.translation_warning
+
+
 def test_gui_subprocess_does_not_loop_on_failed_retry(monkeypatch):
     from manga_translator.mode import subprocess_manager as manager
     monkeypatch.setenv('MANGA_BATCH_RETRY', '1')

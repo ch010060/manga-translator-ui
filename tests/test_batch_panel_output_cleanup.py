@@ -65,6 +65,26 @@ GuiCleanupTests.setUp = setUp
 
 
 class Cases(GuiCleanupTests):
+    def test_requeued_retry_accepts_prior_replacement_only_once(self):
+        book = self.book('retry')
+        self.existing(book)
+        self.window.scan()
+        outputs = self.window.jobs[0]['outputs']
+        initial = panel.output_snapshot(outputs)
+        Image.new('RGB', (15, 15), 'red').save(outputs[0])
+        job = dict(total=2, retry_outputs=set(outputs), initial_snapshot=initial,
+                   retry_baseline=initial, baseline=panel.output_snapshot(outputs), initial_valid=0,
+                   lane_event=dict(event='book_done', total=2, success=1, skipped=1,
+                                   warnings=0, warning_pages=[], failed=0, error=None))
+        baseline = panel.validation_baseline(job, False)
+        self.assertEqual(panel.validate_outputs(outputs, baseline)[0], 1)
+        Image.new('RGB', (15, 15), 'blue').save(outputs[1])
+        self.assertEqual(panel.validate_outputs(outputs, baseline)[0], 2)
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
+        self.assertEqual(panel.validate_outputs(outputs, panel.validation_baseline(job, True))[0], 1)
+        Image.new('RGB', (22, 22), 'blue').save(outputs[0])
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+
     def test_rescan_selects_only_warning_book_and_requires_fresh_output(self):
         a, b = self.book('a'), self.book('b')
         self.existing(a)

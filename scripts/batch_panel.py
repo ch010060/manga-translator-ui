@@ -700,6 +700,7 @@ def validation_baseline(job, force):
     baseline = job.get('baseline', {})
     if force:
         return baseline
+    baseline = job.get('retry_baseline', baseline)
     return {p: baseline[p] for p in job.get('retry_outputs', ()) if p in baseline}
 
 
@@ -1620,6 +1621,7 @@ class Panel(QMainWindow):
             raise RuntimeError('Cannot reset an owned/unverified process')
         valid, _ = validate_outputs(p for p in outputs if p not in retry)
         job['retry_outputs'] = retry
+        job.pop('retry_baseline', None)
         job.update(outputs=outputs, total=len(outputs), selected=selected, initial_valid=valid,
                    initial_snapshot=output_snapshot(outputs), available=valid, done=valid,
                    start=None, end=None, complete=None, exit_code=None, exit_status=None,
@@ -2075,6 +2077,8 @@ class Panel(QMainWindow):
                 job.update(status='待處理', lane=None, lane_event=None, lane_exit=None, exit_seen=False,
                            finalized=False, exit_code=None, exit_status=None, stop_reason=None)
                 if requeue in ('memory', 'crash'):
+                    # A replacement from an earlier lane still counts for this run.
+                    job.setdefault('retry_baseline', job['baseline'])
                     job['memory_requeues' if requeue == 'memory' else 'lane_retries'] += 1
         if brake:
             reason = (f'RAM limit stopped {self.lane_memory_streak} lanes in a row with no book completed; '
@@ -2201,10 +2205,18 @@ class Panel(QMainWindow):
             return event['success'] == job['total']
         # Only a warning retry may reuse already validated, unchanged pages.
         retry = job.get('retry_outputs')
-        if (not retry or event['skipped'] != job['initial_valid']
+        if (not retry or event['skipped'] < job['initial_valid']
                 or event['success'] + event['skipped'] != job['total']):
             return False
         reused = {p: sig for p, sig in job['initial_snapshot'].items() if p not in retry}
+        if 'retry_baseline' in job:
+            # The final worker also skips pages repaired before the requeue.
+            current = output_snapshot(job['baseline'])
+            first = job['retry_baseline']
+            if len(reused) != job['initial_valid']:
+                return False
+            reused.update({p: sig for p, sig in job['baseline'].items()
+                           if p in retry and sig != first.get(p) and current.get(p) == sig})
         return len(reused) == event['skipped'] and output_snapshot(reused) == reused
 
     def archive_status(self, text):

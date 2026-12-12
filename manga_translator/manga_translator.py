@@ -4476,6 +4476,17 @@ class MangaTranslator:
 
         return ctx
 
+    @staticmethod
+    def _record_batch_retry_attempt(batch, mapping, translated_texts, merged_ctx):
+        warning = getattr(merged_ctx, 'translation_warning', None)
+        for page_idx in {idx for idx, _ in mapping}:
+            ctx = batch[page_idx][0]
+            if len(translated_texts) == len(mapping):
+                ctx.retry_translation_attempted = True
+            if warning:
+                ctx.translation_warning = '本页所在翻译批次需检查：' + warning
+                logger.warning(f'{ctx.image_name}: {ctx.translation_warning}')
+
     async def _batch_translate_contexts(self, contexts_with_configs: List[tuple], batch_size: int) -> List[tuple]:
         """
         批量处理翻译步骤，防止内存溢出
@@ -4611,14 +4622,7 @@ class MangaTranslator:
                         batch_index=0,  # 批量处理时第一张图的批次索引为0
                         batch_original_texts=batch_original_texts
                     )
-                    if len(translated_texts) == len(all_texts):
-                        for page_idx, _ in batch_text_mapping:
-                            batch[page_idx][0].retry_translation_attempted = True
-                    if getattr(merged_ctx, 'translation_warning', None):
-                        for page_ctx, _ in batch:
-                            if page_ctx.text_regions:
-                                page_ctx.translation_warning = '本页所在翻译批次需检查：' + merged_ctx.translation_warning
-                                logger.warning(f'{page_ctx.image_name}: {page_ctx.translation_warning}')
+                    self._record_batch_retry_attempt(batch, batch_text_mapping, translated_texts, merged_ctx)
                 else:
                     translated_texts = all_texts  # 无法翻译时保持原文
                     
@@ -5817,6 +5821,7 @@ class MangaTranslator:
                             batch_original_texts=None
                         )
                         
+                        self._record_batch_retry_attempt(preprocessed_contexts, text_mapping, translated_texts, enhanced_ctx)
                         for text_idx, (img_idx, region_idx) in enumerate(text_mapping):
                             if text_idx < len(translated_texts):
                                 ctx, config = preprocessed_contexts[img_idx]
