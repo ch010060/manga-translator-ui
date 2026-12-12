@@ -128,6 +128,10 @@ def _should_skip_existing_cli_file(file_path, cli_config, translator=None, save_
 
     if translator is not None and save_info is not None:
         output_path = translator._calculate_output_path(file_path, save_info)
+        if os.environ.get('MANGA_BATCH_RETRY') == '1':
+            from scripts.batch_retry import pending_pages
+            if Path(file_path).name in pending_pages(Path(output_path).parent):
+                return False, ""
         if os.path.exists(output_path):
             return True, f"输出文件已存在: {os.path.basename(file_path)}"
 
@@ -1061,6 +1065,15 @@ async def run_local_mode(args):
                 memory_limit_percent=getattr(args, 'memory_percent', 80),
                 batch_per_restart=getattr(args, 'batch_per_restart', DEFAULT_BATCH_SIZE_PER_RESTART)
             )
+            if os.environ.get('MANGA_BATCH_RETRY') == '1' and len(args.input) == 1:
+                import json
+                from scripts.batch_retry import pending_pages
+                book = Path(args.input[0]).absolute()
+                warnings = [str(book / name) for name in sorted(pending_pages(book / 'result'))]
+                event = dict(event='book_done', book=str(book), error=None, interrupted=None,
+                             success=success_count, failed=failed_count, skipped=skipped_count,
+                             total=len(all_files) + skipped_count, warnings=len(warnings), warning_pages=warnings)
+                print(LANE_EVENT_PREFIX + json.dumps(event, ensure_ascii=False), flush=True)
             
             print(f"\n{'='*60}")
             if skipped_count > 0:

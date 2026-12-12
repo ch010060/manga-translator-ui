@@ -11,9 +11,13 @@ from pathlib import Path
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.bmp', '.webp', '.avif'}
 
 
+def source_images(book):
+    return sorted(p for p in book.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+
+
 def expected_outputs(book: Path, output_format=None) -> tuple[Path, ...]:
     """Mirror MangaTranslator._calculate_output_path, save_to_source_dir=True."""
-    sources = sorted(p for p in book.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+    sources = source_images(book)
     fmt = output_format
     if not fmt or fmt == '不指定' or not fmt.strip() or fmt.lower() == 'none':
         fmt = None

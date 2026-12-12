@@ -347,6 +347,10 @@ async def translate_with_subprocess(
                     success_count += len(batch_completed)
                     failed_count += len(batch_failed)
                     completed_files.update(batch_completed)
+                    # GUI retries belong to the next run. Only unattempted pages
+                    # (e.g. after a memory restart) should re-enter this loop.
+                    if os.environ.get('MANGA_BATCH_RETRY') == '1':
+                        completed_files.update(batch_failed)
                     
                     print(f"\n📊 批次完成: 成功 {len(batch_completed)}, 失败 {len(batch_failed)}")
                 else:

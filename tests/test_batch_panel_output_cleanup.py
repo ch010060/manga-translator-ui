@@ -14,6 +14,7 @@ from PyQt6.QtWidgets import QApplication, QMessageBox
 sys.path.insert(0, str(Path(__file__).parent))
 import test_batch_panel_p0 as base
 import batch_output_cleanup as cleanup
+from batch_retry import RETRY_FILE, set_pending
 
 panel = base.panel
 REAL_BUILD_COMMAND = panel.batch.build_local_command
@@ -64,6 +65,49 @@ GuiCleanupTests.setUp = setUp
 
 
 class Cases(GuiCleanupTests):
+    def test_requeued_retry_accepts_prior_replacement_only_once(self):
+        book = self.book('retry')
+        self.existing(book)
+        self.window.scan()
+        outputs = self.window.jobs[0]['outputs']
+        initial = panel.output_snapshot(outputs)
+        Image.new('RGB', (15, 15), 'red').save(outputs[0])
+        job = dict(total=2, retry_outputs=set(outputs), initial_snapshot=initial,
+                   retry_baseline=initial, baseline=panel.output_snapshot(outputs), initial_valid=0,
+                   lane_event=dict(event='book_done', total=2, success=1, skipped=1,
+                                   warnings=0, warning_pages=[], failed=0, error=None))
+        baseline = panel.validation_baseline(job, False)
+        self.assertEqual(panel.validate_outputs(outputs, baseline)[0], 1)
+        Image.new('RGB', (15, 15), 'blue').save(outputs[1])
+        self.assertEqual(panel.validate_outputs(outputs, baseline)[0], 2)
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
+        self.assertEqual(panel.validate_outputs(outputs, panel.validation_baseline(job, True))[0], 1)
+        Image.new('RGB', (22, 22), 'blue').save(outputs[0])
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+
+    def test_rescan_selects_only_warning_book_and_requires_fresh_output(self):
+        a, b = self.book('a'), self.book('b')
+        self.existing(a)
+        self.existing(b)
+        set_pending(b/'result', '002.png', True)
+        self.window.scan()
+        self.assertEqual([j['done'] for j in self.window.jobs], [2, 1])
+        self.assertEqual(self.window.table.item(0, 0).checkState(), Qt.CheckState.Unchecked)
+        self.assertEqual(self.window.table.item(1, 0).checkState(), Qt.CheckState.Checked)
+        outputs = self.window.jobs[1]['outputs']
+        retry = panel.retry_outputs(b, outputs)
+        initial = panel.output_snapshot(outputs)
+        job = dict(total=2, retry_outputs=retry, baseline=initial, initial_snapshot=initial,
+                   initial_valid=1, lane_event=dict(event='book_done', total=2, success=1, skipped=1,
+                                                    warnings=0, warning_pages=[], failed=0, error=None))
+        baseline = panel.validation_baseline(job, False)
+        self.assertEqual(panel.validate_outputs(outputs, baseline)[0], 1)
+        Image.new('RGB', (12, 12), 'blue').save(outputs[1])
+        self.assertEqual(panel.validate_outputs(outputs, baseline)[0], 2)
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
+        Image.new('RGB', (15, 15), 'blue').save(outputs[0])
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+
     @unittest.skipUnless(os.environ.get('MANGA_GUI_REAL_CLEANUP_TEST') == '1', 'Opt-in actual model acceptance')
     def test_real_models_three_books_copied_pages(self):
         self.real_models_acceptance(lane_books=12)
@@ -342,6 +386,17 @@ def make_completed(root):
 
 
 class CleanupCoreTests(unittest.TestCase):
+    def test_pending_or_invalid_retry_record_protects_originals(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            book = make_completed(Path(temp))
+            source = (book/'001.png').read_bytes()
+            for record in ('["001.png"]', 'bad JSON', '["../001.png"]', '[]', '{}'):
+                (book/'result'/RETRY_FILE).write_text(record)
+                with self.assertRaises(ValueError):
+                    cleanup.cleanup_completed_book(book, (book/'result/001.png',))
+                self.assertEqual((book/'001.png').read_bytes(), source)
+
     def test_intermediates_removed_and_converted_result_bytes_preserved(self):
         import tempfile
         with tempfile.TemporaryDirectory() as temp:
