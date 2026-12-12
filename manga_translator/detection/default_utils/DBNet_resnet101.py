@@ -1,11 +1,15 @@
 
-import DBHead
 import einops
 import torch
 import torch.nn as nn
 
 # import torch.nn.functional as F
-from torchvision.models import resnet101
+from torchvision.models import ResNet101_Weights, resnet101
+
+if __package__:
+    from . import DBHead
+else:  # Direct execution of the CUDA smoke test below.
+    import DBHead
 
 
 class ImageMultiheadSelfAttention(nn.Module):
@@ -84,7 +88,7 @@ class double_conv_up(nn.Module):
 class TextDetection(nn.Module):
     def __init__(self, pretrained=None):
         super(TextDetection, self).__init__()
-        self.backbone = resnet101(pretrained=True if pretrained else False)
+        self.backbone = resnet101(weights=ResNet101_Weights.IMAGENET1K_V1 if pretrained else None)
 
         self.conv_db = DBHead.DBHead(64, 0)
 
