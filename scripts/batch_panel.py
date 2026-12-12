@@ -704,6 +704,111 @@ def validation_baseline(job, force):
     return {p: baseline[p] for p in job.get('retry_outputs', ()) if p in baseline}
 
 
+class CompletionDialog(QDialog):
+    def __init__(self, parent, metrics, cleanup):
+        super().__init__(parent)
+        self.setWindowTitle('批次翻譯報告')
+        self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
+        self.setMinimumWidth(460)
+        failures = metrics['failed']
+        warnings = metrics['warning_pages']
+        errors = cleanup[2] if cleanup else 0
+        issues = []
+        if failures:
+            issues.append(f"翻譯失敗 {failures} 本")
+        if warnings:
+            issues.append(f"翻譯警告 {metrics['warnings']} 本（{warnings} 頁）")
+        if errors:
+            issues.append(f"清理失敗 {errors} 本")
+        if failures:
+            tone, heading = 'error', '批次結束，部分作品翻譯失敗' if failures < metrics['books'] else '本批翻譯失敗'
+        elif issues:
+            tone, heading = 'warning', '翻譯完成，請檢查結果'
+        else:
+            tone, heading = 'success', '全部翻譯完成'
+        color = THEME[tone]
+        self.setAccessibleName(heading)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 18)
+        layout.setSpacing(18)
+        header = QHBoxLayout()
+        header.setSpacing(14)
+        badge = QLabel()
+        symbol = ICON_PATHS['check' if tone == 'success' else tone]
+        svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">'
+               f'<circle cx="24" cy="24" r="23" fill="{color}" fill-opacity=".12"/>'
+               f'<g transform="translate(9 9) scale(1.25)" fill="none" stroke="{color}" '
+               f'stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{symbol}</g></svg>')
+        pix = QPixmap(168, 168)
+        pix.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pix)
+        QSvgRenderer(svg.encode()).render(painter)
+        painter.end()
+        pix.setDevicePixelRatio(3)
+        badge.setPixmap(pix)
+        header.addWidget(badge)
+        text = QVBoxLayout()
+        title = QLabel(heading)
+        title.setStyleSheet(f'color:{color}; font-size:20px; font-weight:700')
+        text.addWidget(title)
+        detail = QLabel('  ·  '.join(issues) if issues else '沒有失敗或警告')
+        detail.setStyleSheet(f"color:{THEME['muted'] if not issues else THEME['text']}")
+        detail.setWordWrap(True)
+        text.addWidget(detail)
+        header.addLayout(text, 1)
+        layout.addLayout(header)
+
+        card = QWidget()
+        card.setObjectName('resultMetrics')
+        card.setStyleSheet("QWidget#resultMetrics {background:%s; border-radius:9px;}" % THEME['surface'])
+        row = QHBoxLayout(card)
+        row.setContentsMargins(14, 14, 14, 14)
+        for caption, value in (
+            ('完成本數', f"{metrics['completed']} / {metrics['books']}"),
+            ('輸出頁數', f"{metrics['pages_done']} / {metrics['pages_total']}"),
+            ('總耗時', metrics['elapsed']),
+        ):
+            column = QVBoxLayout()
+            label = QLabel(caption)
+            label.setStyleSheet(f"color:{THEME['muted']}")
+            number = QLabel(value)
+            number.setStyleSheet('font-size:19px; font-weight:700')
+            for item in (label, number):
+                column.addWidget(item, alignment=Qt.AlignmentFlag.AlignCenter)
+            row.addLayout(column, 1)
+        layout.addWidget(card)
+        if cleanup:
+            line = QHBoxLayout()
+            line.addWidget(QLabel('自動清理'))
+            line.addStretch()
+            line.setSpacing(16)
+            for count, name, tint in zip(cleanup, ('成功', '跳過', '失敗'), ('success', 'text', 'error')):
+                label = QLabel(f'{name} {count} 本')
+                label.setStyleSheet(f"color:{THEME[tint if count else 'muted']}")
+                line.addWidget(label)
+            layout.addLayout(line)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        close = QPushButton('關閉')
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        primary = close
+        if issues:
+            primary = QPushButton('查看問題作品')
+            primary.clicked.connect(self.show_issues)
+            buttons.addWidget(primary)
+        primary.setObjectName('start')
+        primary.setDefault(True)
+        primary.setMinimumWidth(96)
+        layout.addLayout(buttons)
+
+    def show_issues(self):
+        panel = self.parentWidget()
+        panel.search.clear()
+        panel.filter_buttons['attention'].click()
+        self.accept()
+
+
 class Panel(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1094,6 +1199,8 @@ class Panel(QMainWindow):
     def reset_summary(self):
         if hasattr(self, 'completion_box'):
             self.completion_box.close()
+            self.completion_box.deleteLater()
+            del self.completion_box
         self.run_jobs = ()
         self.started = 0.0
         self.ended = None
@@ -1177,6 +1284,7 @@ class Panel(QMainWindow):
             return status == '執行中' and not job.get('lane_waiting')
         if mode == 'attention':
             return (status in ('失敗', '異常退出', '清理失敗', '停滯逾時', '總時間逾時', '已停止')
+                    or bool(job.get('archive_error'))
                     or bool((job.get('lane_event') or {}).get('warnings')))
         if mode == 'pending':
             return status != '已完成'
@@ -2185,7 +2293,7 @@ class Panel(QMainWindow):
         self.stats.setText(self.completion_text)
         self.transition(Lifecycle.FINISHED)
         if self.notify and not self.batch_stopped:
-            self.notify_completion(title, failed or any(j.get('archive_error') for j in self.run_jobs))
+            self.notify_completion(metrics)
         if self.queued_check is not None:
             self.check_delay.start()
 
@@ -2255,14 +2363,14 @@ class Panel(QMainWindow):
         self.complete_batch()
         self.sync_ui()
 
-    def notify_completion(self, title, failed):
+    def notify_completion(self, metrics):
         QApplication.beep()
         QApplication.alert(self, 5000)
-        self.completion_box = QMessageBox(self)
-        self.completion_box.setWindowTitle(title)
-        self.completion_box.setIcon(QMessageBox.Icon.Warning if failed else QMessageBox.Icon.Information)
-        self.completion_box.setText(self.completion_text)
-        self.completion_box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        cleanup = None
+        if self.archive_summary:
+            errors = sum(bool(j.get('archive_error')) for j in self.run_jobs)
+            cleanup = (metrics['books'] - self.archive_skipped - errors, self.archive_skipped, errors)
+        self.completion_box = CompletionDialog(self, metrics, cleanup)
         self.completion_box.show()
 
     def batch_metrics(self):

@@ -148,6 +148,67 @@ class V2Tests(unittest.TestCase):
         self.assertEqual(self.window.table.item(0, 2).data(panel.PROGRESS_ROLE)[:2], (0, 2))
         self.assertEqual(job['initial_valid'], 2)
 
+    def test_completion_report_from_finished_batch(self):
+        self.ready_library(2)
+        w = self.window
+        del w.notify_completion  # Exercise the real dialog instead of the P1 notification spy.
+        w.notify = True
+        with patch.object(QApplication, 'beep') as beep, patch.object(QApplication, 'alert'):
+            self.seed(('已完成', '已完成'), (2, 2))
+            w.run_cleanup_enabled = True
+            w.jobs[1]['lane_event'] = dict(warnings=1, warning_pages=['002.png'])
+            w.complete_batch()
+            w.complete_batch()
+            beep.assert_called_once()
+            box = w.completion_box
+            self.assertTrue(box.isVisible())
+            self.assertIn('請檢查', box.accessibleName())
+            labels = [item.text() for item in box.findChildren(panel.QLabel)]
+            self.assertIn('4 / 4', labels)
+            self.assertIn('跳過 2 本', labels)
+            self.assertIn('翻譯警告 1 本（1 頁）', labels)
+            box.findChild(QPushButton, 'start').click()
+            self.assertTrue(w.table.isRowHidden(0))
+            self.assertFalse(w.table.isRowHidden(1))
+            self.seed(('已完成', '已完成'), (2, 2))
+            w.notify = False
+            w.run_cleanup_enabled = False
+            w.complete_batch()
+            self.assertFalse(hasattr(w, 'completion_box'))
+            beep.assert_called_once()
+
+    def test_completion_report_and_attention_action(self):
+        self.ready_library(2)
+        w = self.window
+        w.run_jobs = w.jobs
+        metrics = dict(books=2, completed=2, failed=0, warnings=0, warning_pages=0,
+                       pages_done=226, pages_total=226, elapsed='04:19')
+        with patch.object(QApplication, 'beep'), patch.object(QApplication, 'alert'):
+            panel.Panel.notify_completion(w, metrics)
+            box = w.completion_box
+            self.assertEqual(box.accessibleName(), '全部翻譯完成')
+            labels = [item.text() for item in box.findChildren(panel.QLabel)]
+            self.assertIn('226 / 226', labels)
+            self.assertNotIn('自動清理', labels)
+            self.assertEqual(len(box.findChildren(QPushButton)), 1)
+            box.close()
+            w.archive_summary = '清理'
+            w.archive_skipped = 0
+            w.jobs[1]['archive_error'] = 'IO error'
+            w.search.setText('no-match')
+            panel.Panel.notify_completion(w, metrics)
+            box = w.completion_box
+            self.assertIn('請檢查', box.accessibleName())
+            box.findChild(QPushButton, 'start').click()
+            self.assertFalse(box.isVisible())
+            self.assertTrue(w.table.isRowHidden(0))
+            self.assertFalse(w.table.isRowHidden(1))
+            metrics.update(warnings=1, warning_pages=3, failed=1, completed=1)
+            panel.Panel.notify_completion(w, metrics)
+            self.assertIn('失敗', w.completion_box.accessibleName())
+            self.assertTrue(any('3 頁' in label.text() for label in w.completion_box.findChildren(panel.QLabel)))
+            w.completion_box.close()
+
     def test_V07_filter_and_row_selection_do_not_change_checkboxes(self):
         self.ready_library(2)
         self.window.table.item(1, 0).setCheckState(Qt.CheckState.Unchecked)
