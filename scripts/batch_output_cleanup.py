@@ -11,9 +11,11 @@ import os
 import shutil
 import stat
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path, PureWindowsPath
 
-from batch_job_runtime import IMAGE_EXTENSIONS, validate_outputs
+from batch_job_runtime import IMAGE_EXTENSIONS, validate_gui_outputs
 from batch_retry import pending_pages
 
 
@@ -99,7 +101,7 @@ def _images(directory):
 
 
 def _validate(outputs):
-    _, errors = validate_outputs(outputs)
+    _, errors = validate_gui_outputs(outputs)
     if errors:
         raise ValueError('成品不完整：' + '; '.join(errors[:5]))
 
@@ -150,24 +152,32 @@ def cleanup_completed_book(book, expected):
         with path.open('rb') as stream:
             return hashlib.file_digest(stream, 'sha256').digest()
 
+    def stage_copy(source):
+        _ancestors(source)
+        target = stage / source.name
+        shutil.copy2(source, target)
+        checksum = digest(source)
+        if digest(target) != checksum:
+            raise ValueError(f'成品副本雜湊不同：{source.name}')
+        return source.name, checksum
+
+    def verify_root(item):
+        name, checksum = item
+        if digest(book / name) != checksum:
+            raise ValueError(f'根目錄成品雜湊不同：{name}')
+
     stage = Path(tempfile.mkdtemp(prefix='.batch-cleanup-', dir=book))
     try:
-        hashes = {}
-        for source in keep:
-            _ancestors(source)
-            target = stage / source.name
-            shutil.copy2(source, target)
-            hashes[source.name] = digest(source)
-            if digest(target) != hashes[source.name]:
-                raise ValueError(f'成品副本雜湊不同：{source.name}')
-        if _tree(book, ignore=stage) != entries:
-            raise ValueError('準備清理期間作品目錄改變')
-        for source in keep:
-            _ancestors(stage)
-            os.replace(stage / source.name, book / source.name)
-        for name, checksum in hashes.items():
-            if digest(book / name) != checksum:
-                raise ValueError(f'根目錄成品雜湊不同：{name}')
+        # Fully consume each phase before replacing originals or removing results.
+        with (ThreadPoolExecutor(max_workers=4) if len(outputs) >= 4 else nullcontext()) as pool:
+            run = pool.map if pool else map
+            hashes = dict(run(stage_copy, keep))
+            if _tree(book, ignore=stage) != entries:
+                raise ValueError('準備清理期間作品目錄改變')
+            for source in keep:
+                _ancestors(stage)
+                os.replace(stage / source.name, book / source.name)
+            list(run(verify_root, hashes.items()))
         root_keep = {book / source.name for source in keep}
         # Enumerated, bottom-up removal never follows a link or absorbs new files.
         for path in sorted(entries, key=lambda p: len(p.parts), reverse=True):

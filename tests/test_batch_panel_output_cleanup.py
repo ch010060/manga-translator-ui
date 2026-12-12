@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -386,6 +387,74 @@ def make_completed(root):
 
 
 class CleanupCoreTests(unittest.TestCase):
+    def many_pages(self, root):
+        book = make_completed(root)
+        result = book/'result'
+        pages = [result/f'{i:03}.png' for i in range(1, 10)]
+        for page in pages[1:]:
+            shutil.copy2(book/'001.png', book/page.name)
+            shutil.copy2(pages[0], page)
+        (result/'translation_map.json').write_text(json.dumps(
+            {str(p): str(book/p.name) for p in pages}))
+        return book, pages
+
+    def test_parallel_validation_preserves_page_order_and_baseline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            book, pages = self.many_pages(Path(temp))
+            baseline = panel.output_snapshot([pages[4]])
+            pages[1].write_bytes(b'broken')
+            pages[7].unlink()
+            valid, errors = panel.validate_outputs(iter(pages), baseline)
+            self.assertEqual(valid, 6)
+            self.assertEqual([e.split(':')[0] for e in errors], ['002.png', '005.png', '008.png'])
+            self.assertIn('unchanged', errors[1])
+            with self.assertRaises(ValueError):
+                cleanup.cleanup_completed_book(book, pages)
+            self.assertEqual(len(list(book.glob('*.png'))), 9)
+
+    def test_parallel_staging_failure_never_promotes_outputs(self):
+        copy = shutil.copy2
+        for problem in ('permission', 'checksum', 'directory_change'):
+            with self.subTest(problem=problem), tempfile.TemporaryDirectory() as temp:
+                book, pages = self.many_pages(Path(temp))
+                originals = {p.name: p.read_bytes() for p in book.glob('*.png')}
+                results = {p.name: p.read_bytes() for p in (book/'result').iterdir()}
+
+                def stage(src, dst):
+                    if src == pages[4] and problem == 'permission':
+                        raise PermissionError('access denied')
+                    copy(src, dst)
+                    if src == pages[4]:
+                        if problem == 'checksum':
+                            dst.write_bytes(b'corrupt')
+                        elif problem == 'directory_change':
+                            (book/'new.txt').write_text('external edit')
+
+                with patch.object(cleanup.shutil, 'copy2', side_effect=stage), \
+                     patch.object(cleanup.os, 'replace') as replace:
+                    with self.assertRaisesRegex(ValueError, '復原現場'):
+                        cleanup.cleanup_completed_book(book, pages)
+                    replace.assert_not_called()
+                self.assertEqual(originals, {p.name: p.read_bytes() for p in book.glob('*.png')})
+                self.assertEqual(results, {p.name: p.read_bytes() for p in (book/'result').iterdir()})
+
+    def test_parallel_root_checksum_failure_keeps_result_tree(self):
+        with tempfile.TemporaryDirectory() as temp:
+            book, pages = self.many_pages(Path(temp))
+            results = {p.name: p.read_bytes() for p in (book/'result').iterdir()}
+            replace = os.replace
+
+            def corrupt(src, dst):
+                replace(src, dst)
+                if dst.name == pages[3].name:
+                    dst.write_bytes(b'corrupt')
+
+            with patch.object(cleanup.os, 'replace', side_effect=corrupt):
+                with self.assertRaisesRegex(ValueError, '根目錄成品雜湊不同'):
+                    cleanup.cleanup_completed_book(book, pages)
+            self.assertEqual(results, {p.name: p.read_bytes() for p in (book/'result').iterdir()})
+            self.assertTrue(cleanup.has_archive_record(book))
+
     def test_pending_or_invalid_retry_record_protects_originals(self):
         import tempfile
         with tempfile.TemporaryDirectory() as temp:
