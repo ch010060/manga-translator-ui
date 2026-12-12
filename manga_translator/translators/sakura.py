@@ -193,6 +193,10 @@ class SakuraDict():
         return self.dict_str
 
 
+class _TruncatedMismatch(str):
+    """A length-limited reply with the wrong line count, scoped to this request."""
+
+
 @dataclass
 class _QualityRequestBudget:
     remaining: int
@@ -485,7 +489,10 @@ class SakuraTranslator(CommonTranslator):
                 self._set_gpt_style(style)
                 self.logger.warning(f'{error_message} 尝试次数: {i + 1}。当前参数风格：{self._current_style}。')
                 budget.remaining -= 1
-                retry_resp = self._normalize_response_text(await self._handle_translation_request(queries))
+                reply = await self._handle_translation_request(queries)
+                if isinstance(reply, _TruncatedMismatch):
+                    return None
+                retry_resp = self._normalize_response_text(reply)
                 if not check_func(retry_resp):
                     return retry_resp
             return None
@@ -629,12 +636,13 @@ class SakuraTranslator(CommonTranslator):
         queries = self._preprocess_queries(queries)
 
         # 发送翻译请求
-        response = await self._handle_translation_request(queries)
-        response = self._normalize_response_text(response)
+        reply = await self._handle_translation_request(queries)
+        response = self._normalize_response_text(reply)
         self.logger.debug(f'-- Sakura Response --\n{response}\n\n')
 
         # 检查翻译结果是否存在重复或行数不匹配的问题
-        translations = await self._check_translation_quality(queries, response)
+        translations = await self._check_translation_quality(
+            queries, response, allow_retry=not isinstance(reply, _TruncatedMismatch))
 
         if self._fallback_reasons:
             warning = 'Sakura 翻译未完全成功，部分内容返回原文：' + '、'.join(sorted(self._fallback_reasons))
@@ -728,11 +736,19 @@ class SakuraTranslator(CommonTranslator):
         validate_openai_response(response, self.logger)
         
         # 提取并返回响应文本
-        for choice in response.choices:
-            if 'text' in choice:
-                return choice.text
-
-        return response.choices[0].message.content
+        choice = response.choices[0]
+        text = getattr(choice, 'text', None) or choice.message.content
+        reason = getattr(choice, 'finish_reason', None)
+        usage = getattr(response, 'usage', None)
+        self.logger.info(
+            "Sakura finish_reason=%s prompt_tokens=%s completion_tokens=%s max_tokens=%s",
+            reason, getattr(usage, 'prompt_tokens', None),
+            getattr(usage, 'completion_tokens', None), max_token_num)
+        if reason == 'length' and isinstance(input_text_list, list):
+            lines = self._split_text(self._normalize_response_text(text))
+            if len(lines) != len(input_text_list):
+                return _TruncatedMismatch(text)
+        return text
 
     def _set_gpt_style(self, style_name: str):
         """
