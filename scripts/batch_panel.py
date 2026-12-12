@@ -853,6 +853,7 @@ class Panel(QMainWindow):
         self.archive_attempted = False
         self.archive_progress = ''
         self.archive_summary = ''
+        self.archive_counts = None
         self.run_cleanup_enabled = False
         container = QWidget()
         container.setObjectName('surface')
@@ -1207,6 +1208,7 @@ class Panel(QMainWindow):
         self.batch_stopped = False
         self.archive_attempted = False
         self.archive_summary = ''
+        self.archive_counts = None
         self.stats.setStyleSheet('')
         self.overall.setRange(0, 100)
         self.overall.setValue(0)
@@ -1729,6 +1731,8 @@ class Panel(QMainWindow):
             raise RuntimeError('Cannot reset an owned/unverified process')
         valid, _ = validate_outputs(p for p in outputs if p not in retry)
         job['retry_outputs'] = retry
+        if selected and not job.get('archive_protected'):
+            job['archive_error'] = None
         job.pop('retry_baseline', None)
         job.update(outputs=outputs, total=len(outputs), selected=selected, initial_valid=valid,
                    initial_snapshot=output_snapshot(outputs), available=valid, done=valid,
@@ -2273,7 +2277,7 @@ class Panel(QMainWindow):
                 self.transition(Lifecycle.ARCHIVING)
                 worker.start()
                 return
-            self.archive_summary = f'清理：成功 0 本、跳過 {self.archive_skipped} 本'
+            self.record_cleanup_counts(0, 0)
         self.ended = time.monotonic()
         metrics = self.batch_metrics()
         completed, failed = metrics['completed'], metrics['failed']
@@ -2356,21 +2360,21 @@ class Panel(QMainWindow):
                 except OSError:
                     pass  # UI retains the outcome even if the log volume is unavailable.
             self.render_job_row(self.jobs.index(job), job)
-        self.archive_summary = (f'清理：成功 {len(worker.results) - failures} 本、'
-                                f'跳過 {self.archive_skipped} 本、失敗 {failures} 本')
+        self.record_cleanup_counts(len(worker.results) - failures, failures)
         self.archive_worker = None
         worker.deleteLater()
         self.complete_batch()
         self.sync_ui()
 
+    def record_cleanup_counts(self, succeeded, failed):
+        self.archive_counts = (succeeded, self.archive_skipped, failed)
+        self.archive_summary = (f'清理：成功 {succeeded} 本、跳過 {self.archive_skipped} 本、'
+                                f'失敗 {failed} 本')
+
     def notify_completion(self, metrics):
         QApplication.beep()
         QApplication.alert(self, 5000)
-        cleanup = None
-        if self.archive_summary:
-            errors = sum(bool(j.get('archive_error')) for j in self.run_jobs)
-            cleanup = (metrics['books'] - self.archive_skipped - errors, self.archive_skipped, errors)
-        self.completion_box = CompletionDialog(self, metrics, cleanup)
+        self.completion_box = CompletionDialog(self, metrics, self.archive_counts)
         self.completion_box.show()
 
     def batch_metrics(self):

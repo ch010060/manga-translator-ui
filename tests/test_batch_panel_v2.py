@@ -177,6 +177,29 @@ class V2Tests(unittest.TestCase):
             self.assertFalse(hasattr(w, 'completion_box'))
             beep.assert_called_once()
 
+    def test_retry_after_cleanup_error_counts_only_current_batch(self):
+        self.ready_library(2)
+        w = self.window
+        w.jobs[0]['archive_error'] = 'previous cleanup failed'
+        self.seed(('已完成', '已完成'), (2, 2))
+        self.assertIsNone(w.jobs[0]['archive_error'])
+        w.run_cleanup_enabled = True
+        w.complete_batch()
+        self.assertEqual(w.archive_counts, (0, 2, 0))
+        self.assertIn('全部翻譯完成', w.completion_text)
+        self.seed(('已完成', '已完成'), (2, 2))
+        self.assertIsNone(w.archive_counts)
+
+    def test_reset_keeps_protected_and_unselected_cleanup_errors(self):
+        self.ready_library(2)
+        w = self.window
+        self.seed(('已完成', '已完成'), (2, 2))
+        for job, protected in zip(w.jobs, (True, False)):
+            job.update(archive_error='unresolved', archive_protected=protected, archived=False)
+            w.reset_job(job, job['outputs'], selected=protected)
+            self.assertEqual(job['archive_error'], 'unresolved')
+        self.assertEqual(w.jobs[0]['status'], '清理失敗')
+
     def test_completion_report_and_attention_action(self):
         self.ready_library(2)
         w = self.window
@@ -192,8 +215,8 @@ class V2Tests(unittest.TestCase):
             self.assertNotIn('自動清理', labels)
             self.assertEqual(len(box.findChildren(QPushButton)), 1)
             box.close()
-            w.archive_summary = '清理'
             w.archive_skipped = 0
+            w.record_cleanup_counts(1, 1)
             w.jobs[1]['archive_error'] = 'IO error'
             w.search.setText('no-match')
             panel.Panel.notify_completion(w, metrics)
