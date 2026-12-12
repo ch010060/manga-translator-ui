@@ -41,6 +41,22 @@ def test_response_quote_wrappers(source, reply, expected):
     translator._handle_translation_request.assert_awaited_once()
 
 
+@pytest.mark.parametrize('source, reply, expected', [
+    ('「元気で明るい子」になるようにって', '「「要成为活泼开朗的孩子」。」', '「要成为活泼开朗的孩子」。'),
+    ('「一」「二」', '「一」「二」', '「一」「二」'),
+    ('「一」「二」', '「「一」「二」」', '「一」「二」'),
+    ('題は「春」', '标题是「春」', '标题是「春」'),
+    ('題は「春」', '「标题是「春」', '标题是「春」'),
+    ('「春」です', '「春」来了」', '「春」来了'),
+    ('「春」', '「「春」」', '「春」'),
+    ('春', '「「春」」', '春'),
+])
+def test_keep_quoted_source_spans(source, reply, expected):
+    translator = _make_translator()
+    translator._handle_translation_request = AsyncMock(return_value=reply)
+    assert asyncio.run(translator._translate('JPN', 'CHS', [source])) == [expected]
+
+
 def test_repeat_count_reports_max_below_threshold():
     translator = _make_translator()
     assert translator._get_repeat_count("あ" * 15, 20) == 15

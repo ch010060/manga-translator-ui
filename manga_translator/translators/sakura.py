@@ -577,15 +577,29 @@ class SakuraTranslator(CommonTranslator):
                 translations.append(response)
         return translations
 
-    def _delete_quotation_mark(self, texts: List[str]) -> List[str]:
-        """
-        删除文本中的「」标记。
-        """
-        new_texts = []
-        for text in texts:
-            text = text.strip('「」')
-            new_texts.append(text)
-        return new_texts
+    @staticmethod
+    def _remove_prompt_quotes(text: str, query: str) -> str:
+        source = query[1:-1]
+        if '「' not in source or '」' not in source:
+            return text.strip('「」')
+
+        # Strip only the enclosing prompt pair, preserving 「first」「second」.
+        # A model can also omit one side of the wrapper.
+        def balanced(value: str) -> bool:
+            depth = 0
+            for char in value:
+                depth += (char == '「') - (char == '」')
+                if depth < 0:
+                    return False
+            return depth == 0
+
+        if text.startswith('「') and text.endswith('」') and balanced(text[1:-1]):
+            return text[1:-1]
+        if text.endswith('」') and balanced(text[:-1]):
+            return text[:-1]
+        if text.startswith('「') and balanced(text[1:]):
+            return text[1:]
+        return text
 
     def _source_fallback(self, queries: List[str], reason: str) -> List[str]:
         if not hasattr(self, '_fallback_reasons'):
@@ -616,7 +630,8 @@ class SakuraTranslator(CommonTranslator):
             if ctx is not None:
                 ctx.translation_warning = warning
             self.logger.warning(f'{getattr(ctx, "image_name", "未知页面")}: {warning}')
-        return self._delete_quotation_mark(translations)
+        return [self._remove_prompt_quotes(text, query)
+                for text, query in zip(translations, queries)]
 
     async def _handle_translation_request(self, prompt) -> str:
         """
