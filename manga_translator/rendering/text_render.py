@@ -476,6 +476,11 @@ def _create_text_layout(text: str, font_size: int, letter_spacing: float = 1.0):
     if not text:
         return text, qfont, None, None
     layout = QTextLayout(text, qfont)
+    # A stray RTL glyph from OCR must not reverse a Chinese dialogue line.
+    if re.search(r'[\u0590-\u08ff]', text) and re.search(r'[\u4e00-\u9fff]', text):
+        option = layout.textOption()
+        option.setTextDirection(Qt.LayoutDirection.LeftToRight)
+        layout.setTextOption(option)
     layout.beginLayout()
     line = layout.createLine()
     if not line.isValid():
@@ -604,6 +609,8 @@ def _rasterize_path(path: QPainterPath) -> Tuple[np.ndarray, int, int]:
     width = max(0, math.ceil(rect.right()) - left)
     height = max(0, math.ceil(rect.bottom()) - top)
     if width <= 0 or height <= 0:
+        return np.zeros((0, 0), dtype=np.uint8), left, top
+    if not _safe_canvas(height, width):
         return np.zeros((0, 0), dtype=np.uint8), left, top
     image = QImage(width, height, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(0)
@@ -736,8 +743,8 @@ def _horizontal_line(text: str, font_size: int, letter_spacing: float = 1.0):
 
 
 def _line_logical_width(line, text_length: int) -> float:
-    cursor_x = line.cursorToX(text_length)
-    return float(cursor_x[0] if isinstance(cursor_x, tuple) else cursor_x)
+    # The final cursor can be at x=0 for RTL runs.
+    return float(line.horizontalAdvance())
 
 
 def _line_metrics(text: str, font_size: int, letter_spacing: float = 1.0) -> dict:
@@ -1016,6 +1023,17 @@ def put_char_horizontal(font_size: int, cdpt: str, pen_l: Tuple[int, int], canva
     return char_offset_x
 
 
+def _safe_canvas(height, width):
+    return 0 < min(height, width) and max(height, width) < 32767 and height * width <= 16_000_000
+
+
+def _text_canvas(height, width):
+    if not _safe_canvas(height, width):
+        logger.error(f"[RENDER SKIPPED] Unsafe text canvas {width}x{height}")
+        return None
+    return np.zeros((height, width), dtype=np.uint8)
+
+
 def put_text_horizontal(font_size: int, text: str, width: int, height: int, alignment: str, reversed_direction: bool, fg: Tuple[int, int, int], bg: Tuple[int, int, int], lang: str = 'en_US', hyphenate: bool = True, line_spacing: int = 0, config=None, region_count: int = 1, stroke_width: float = None, letter_spacing: float = 1.0):
     text = compact_special_symbols(text, convert_ascii_ellipsis=False)
     if not text:
@@ -1043,7 +1061,9 @@ def put_text_horizontal(font_size: int, text: str, width: int, height: int, alig
     max_visual_width = max((max(0.0, right - left) for left, right in extents), default=0.0)
     canvas_w = int(math.ceil(max(max_visual_width, max(logical_widths, default=0.0)) + (font_size + bg_size) * 2))
     canvas_h = int(math.ceil(logical_y + max(0.0, -min_ink_top) + max(0.0, max_ink_bottom - logical_y) + bg_size * 2))
-    canvas_text = np.zeros((canvas_h, canvas_w), dtype=np.uint8)
+    canvas_text = _text_canvas(canvas_h, canvas_w)
+    if canvas_text is None:
+        return None
     canvas_border = np.zeros_like(canvas_text)
     base_x = canvas_w - bg_size - 10 if reversed_direction else font_size + bg_size
     base_y = bg_size + max(0.0, -min_ink_top)
@@ -1081,7 +1101,9 @@ def put_text_vertical(font_size: int, text: str, h: int, alignment: str, fg: Tup
     line_widths = [layout['width'] for layout in layouts]
     max_height = max((layout['height'] for layout in layouts), default=0)
     content_width = sum(line_widths) + spacing_x * max(0, len(line_widths) - 1)
-    canvas_text = np.zeros((max_height + (font_size + bg_size) * 2, content_width + (font_size + bg_size) * 2), dtype=np.uint8)
+    canvas_text = _text_canvas(max_height + (font_size + bg_size) * 2, content_width + (font_size + bg_size) * 2)
+    if canvas_text is None:
+        return None
     canvas_border = np.zeros_like(canvas_text)
     current_edge = font_size + bg_size + content_width
     columns = []

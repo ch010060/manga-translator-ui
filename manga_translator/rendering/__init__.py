@@ -281,6 +281,8 @@ def calc_font_from_box(width: float, height: float, text: str, is_horizontal: bo
     if not text:
         return 1
 
+    # One line/column requires at least one em on the cross axis.
+    limit = max(1, int(min(height if is_horizontal else width, 8192)))
     def _fits(fs: int) -> bool:
         req_w, req_h, _ = calc_box_from_font(
             fs,
@@ -293,21 +295,15 @@ def calc_font_from_box(width: float, height: float, text: str, is_horizontal: bo
             angle=0,
             letter_spacing=letter_spacing
         )
+        if req_w <= 0 or req_h <= 0:
+            # Missing glyph metrics are not a zero-area fit. Estimate full-width cells.
+            lines = re.split(r'\[BR\]|<br>|【BR】|\n', text, flags=re.I)
+            req_w, req_h = fs * max(map(len, lines)), fs * len(lines)
+            if not is_horizontal:
+                req_w, req_h = req_h, req_w
         return req_w <= width and req_h <= height
 
-    if not _fits(1):
-        return 1
-
-    lo = 1
-    hi = max(1, int(min(width, height)))
-    hi = min(hi, 8192)
-
-    while hi < 8192 and _fits(hi):
-        lo = hi
-        hi = min(hi * 2, 8192)
-        if hi == lo:
-            break
-
+    lo, hi = 1, limit
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if _fits(mid):
@@ -2176,6 +2172,9 @@ def render(
     disable_font_border,
     config: Config
 ):
+    # Only a completed composite clears this flag. Early exits must protect
+    # the source page from batch cleanup and schedule it for retry.
+    region.render_warning = True
     region.translation = _apply_vertical_horizontal_markup(
         region.translation,
         render_horizontally=_resolve_region_render_horizontal(region),
@@ -2278,6 +2277,13 @@ def render(
     middle_pts = (dst_points[:, [1, 2, 3, 0]] + dst_points) / 2
     norm_h = np.linalg.norm(middle_pts[:, 1] - middle_pts[:, 3], axis=1)
     norm_v = np.linalg.norm(middle_pts[:, 2] - middle_pts[:, 0], axis=1)
+    if (not np.isfinite(dst_points).all() or min(norm_h[0], norm_v[0]) < 0.5
+            or max(norm_h[0], norm_v[0]) >= 32767):
+        logger.error("[RENDER SKIPPED] Invalid destination dimensions")
+        return img
+    # Also protect imported layouts that bypass font fitting.
+    if region.font_size > max(norm_h[0], norm_v[0]) * 2:
+        region.font_size = max(1, int(min(norm_h[0], norm_v[0])))
     r_orig = np.mean(norm_h / norm_v)
 
     render_horizontally = _resolve_region_render_horizontal(region)
@@ -2363,43 +2369,13 @@ def render(
     if h == 0 or w == 0:
         logger.warning(f"Skipping rendering for region with invalid dimensions (w={w}, h={h}). Text: '{region.translation}'")
         return img
-    r_temp = w / h
-
-    box = None
-    if render_horizontally:
-        if r_temp > r_orig:
-            h_ext = int((w / r_orig - h) // 2) if r_orig > 0 else 0
-            if h_ext >= 0:
-                box = np.zeros((h + h_ext * 2, w, 4), dtype=np.uint8)
-                box[h_ext:h_ext+h, 0:w] = temp_box
-            else:
-                box = temp_box.copy()
-        else:
-            w_ext = int((h * r_orig - w) // 2)
-            if w_ext >= 0:
-                box = np.zeros((h, w + w_ext * 2, 4), dtype=np.uint8)
-                # 横排文本默认水平居中
-                box[0:h, w_ext:w_ext+w] = temp_box
-            else:
-                box = temp_box.copy()
-    else:
-        if r_temp > r_orig:
-            h_ext = int(w / (2 * r_orig) - h / 2) if r_orig > 0 else 0
-            if h_ext >= 0:
-                box = np.zeros((h + h_ext * 2, w, 4), dtype=np.uint8)
-                box[h_ext:h_ext+h, 0:w] = temp_box
-            else:
-                box = temp_box.copy()
-        else:
-            w_ext = int((h * r_orig - w) / 2)
-            if w_ext >= 0:
-                box = np.zeros((h, w + w_ext * 2, 4), dtype=np.uint8)
-                # 竖排文本水平居中
-                box[0:h, w_ext:w_ext+w] = temp_box
-            else:
-                box = temp_box.copy()
-
-    src_points = np.array([[0, 0], [box.shape[1], 0], [box.shape[1], box.shape[0]], [0, box.shape[0]]]).astype(np.float32)
+    # Virtual transparent padding: warpPerspective already samples zero outside
+    # the source. Avoid allocating a potentially enormous padded RGBA canvas.
+    box = temp_box
+    dx = max(0, int((h * r_orig - w) / 2))
+    dy = max(0, int((w / r_orig - h) / 2))
+    src_points = np.array([[-dx, -dy], [w + dx, -dy], [w + dx, h + dy],
+                           [-dx, h + dy]], dtype=np.float32)
 
     # 智能边界调整：检查文本是否超出图片边界
     img_h, img_w = img.shape[:2]
@@ -2451,7 +2427,7 @@ def render(
 
     # 统一使用局部区域渲染，避免 OpenCV warpPerspective 的 32767 像素限制
     SHRT_MAX = 32767
-    if box.shape[0] > SHRT_MAX or box.shape[1] > SHRT_MAX:
+    if max(box.shape[:2]) >= SHRT_MAX:
         logger.error(f"[RENDER SKIPPED] Text box size exceeds OpenCV limit (32767). "
                      f"box={box.shape[:2]}, text='{region.translation[:50] if hasattr(region, 'translation') else 'N/A'}...'")
         return img
@@ -2469,7 +2445,7 @@ def render(
     local_h = local_y2 - local_y1
     
     # 检查局部区域是否仍然超限
-    if local_w > SHRT_MAX or local_h > SHRT_MAX:
+    if min(local_w, local_h) <= 0 or max(local_w, local_h) >= SHRT_MAX or local_w * local_h > 32_000_000:
         logger.error(f"[RENDER SKIPPED] Local region still exceeds OpenCV limit. "
                      f"local_size=({local_w}, {local_h}), text='{region.translation[:50] if hasattr(region, 'translation') else 'N/A'}...'")
         return img
@@ -2510,11 +2486,15 @@ def render(
         img_target_x2 = local_x1 + valid_x2
         
         target_region = img[img_target_y1:img_target_y2, img_target_x1:img_target_x2]
+        if not mask_region.any():
+            logger.warning("[RENDER SKIPPED] Empty text mask")
+            return img
         if canvas_region.shape[:2] == target_region.shape[:2]:
             img[img_target_y1:img_target_y2, img_target_x1:img_target_x2] = np.clip(
                 (target_region.astype(np.float32) * (1 - mask_region) + canvas_region.astype(np.float32) * mask_region), 
                 0, 255
             ).astype(np.uint8)
+            region.render_warning = False
         else:
             logger.warning(f"Text region size mismatch: canvas={canvas_region.shape[:2]}, target={target_region.shape[:2]}, skipping region")
     else:

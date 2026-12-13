@@ -510,6 +510,7 @@ def classify_log_line(line):
                 if LOG_WARNING_RE.search(surrounding):
                     return 'warning'
             return 'meta'
+    line = re.sub(r'\berror\s*=\s*None(?=\s*(?:[,)]|$))|❌\s*(?:失败|失敗)\s*[:：]\s*0\b', '', line, flags=re.I)
     if LOG_ERROR_RE.search(line):
         return 'error'
     if LOG_WARNING_RE.search(line):
@@ -946,6 +947,7 @@ class Panel(QMainWindow):
         self.started = 0.0
         self.ended = None
         self.batch_stopped = False
+        self.memory_wait_since = None
         self.cleaners = []
         self.archive_worker = None
         self.archive_attempted = False
@@ -2060,6 +2062,7 @@ class Panel(QMainWindow):
         self.batch_stopped = False
         self.run_cleanup_enabled = self.cleanup_outputs.isChecked()
         self.lane_memory_streak = 0
+        self.memory_wait_since = None
         self.lanes_launched = 0
         self.stats.setStyleSheet('')
         for job, outputs, retry in zip(self.jobs, output_sets, retries):
@@ -2126,6 +2129,22 @@ class Panel(QMainWindow):
                 capacity += spare
         return capacity
 
+    def waiting_for_memory(self):
+        if self.memory_wait_since is None:
+            return False
+        import psutil
+        limit = self.options.memory_percent
+        if psutil.virtual_memory().percent <= limit:
+            self.memory_wait_since = None
+            return False
+        if time.monotonic() - self.memory_wait_since >= 60:
+            self.batch_stopped = True
+            self.memory_wait_since = None
+            for job in self.jobs:
+                if job['status'] == '待處理':
+                    job.update(status='已停止', error=f'RAM 持續超過 {limit}% 達 60 秒')
+        return True
+
     def schedule(self):
         if self.lifecycle != Lifecycle.RUNNING:
             return
@@ -2134,6 +2153,8 @@ class Panel(QMainWindow):
         process_limit = self.run_process_limit or self.concurrent.value()
         lane_slots = (self.run_lane_slots or max(1, int(self.advanced.get('lane_slots', 1) or 1))) if lane_books else 1
         pending_list = self.pending_jobs()
+        if pending_list and self.waiting_for_memory():
+            return
         for idx, job in enumerate(pending_list):
             if active >= process_limit:
                 break
@@ -2259,6 +2280,10 @@ class Panel(QMainWindow):
                 continue
             if not isinstance(event, dict):
                 continue
+            if (event.get('interrupted') == 'memory' or
+                    (event.get('event') == 'lane_exit' and event.get('reason') == 'memory')):
+                if self.memory_wait_since is None and self.options.memory_percent:
+                    self.memory_wait_since = time.monotonic()
             if event.get('event') == 'lane_exit':
                 leader['lane_exit'] = event
                 continue
@@ -2290,6 +2315,11 @@ class Panel(QMainWindow):
     def advance_lane(self, leader):
         """Claim next pending book(s) up to lane_slots as books finish in this worker."""
         if leader.get('lane_stdin_closed'):
+            return
+        if self.memory_wait_since is not None:
+            # Drain current work and release the worker's models before a restart.
+            leader['lane_stdin_closed'] = True
+            leader['process'].closeWriteChannel()
             return
         lane = leader['lane']
         slots = max(1, int(leader.get('lane_slots', 1) or 1))
@@ -2658,6 +2688,8 @@ class Panel(QMainWindow):
 
     def tick(self):
         now = time.monotonic()
+        if self.lifecycle == Lifecycle.RUNNING and self.memory_wait_since is not None:
+            self.schedule()
         for row, job in enumerate(self.jobs):
             if job['process'] is not None and job['status'] == '執行中':
                 snapshot = output_snapshot(job['outputs'])

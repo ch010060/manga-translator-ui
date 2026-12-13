@@ -38,6 +38,12 @@ class FilterAndLogTests(unittest.TestCase):
         return [self.window.jobs[r]['book'].name for r in range(len(self.window.jobs))
                 if not self.window.table.isRowHidden(r)]
 
+    def test_clean_backend_summaries(self):
+        for line in ('[local] Context 1: result=False, success=True, error=None', '❌ 失败: 0'):
+            self.assertNotEqual(panel.classify_log_line(line), 'error')
+        for line in ('❌ 失败: 10', 'error=OOM', 'ERROR: error=None', '❌ 失败: 0 Traceback'):
+            self.assertEqual(panel.classify_log_line(line), 'error')
+
     def test_status_filter_chips_and_search_combine_without_changing_checkboxes(self):
         self.seed_mixed()
         before = [self.window.table.item(r, 0).checkState() for r in range(len(self.window.jobs))]
