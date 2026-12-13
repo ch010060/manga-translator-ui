@@ -2621,7 +2621,11 @@ class Panel(QMainWindow):
             return event['success'] == job['total']
         # Ordinary resumes and warning retries may reuse only verified outputs.
         retry = job.get('retry_outputs')
-        if (retry is None or event['success'] <= 0 or event['skipped'] < job['initial_valid']
+        # A replacement worker may skip every page after the first worker
+        # repaired all pending outputs but exited before reporting completion.
+        if (retry is None or event['success'] < 0
+                or (event['success'] == 0 and 'retry_baseline' not in job)
+                or event['skipped'] < job['initial_valid']
                 or event['success'] + event['skipped'] != job['total']):
             return False
         reused = {p: sig for p, sig in job['initial_snapshot'].items() if p not in retry}

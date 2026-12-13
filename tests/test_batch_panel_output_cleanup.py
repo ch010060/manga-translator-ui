@@ -90,6 +90,22 @@ class Cases(GuiCleanupTests):
         Image.new('RGB', (22, 22), 'blue').save(outputs[0])
         self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
 
+    def test_requeued_worker_skips_all_only_after_verified_repairs(self):
+        book = self.book('repaired')
+        self.existing(book)
+        outputs = tuple(sorted((book/'result').glob('*.png')))
+        initial = panel.output_snapshot(outputs)
+        job = dict(total=2, initial_valid=1, retry_outputs={outputs[1]},
+                   initial_snapshot=initial, retry_baseline=initial, baseline=initial,
+                   lane_event=dict(event='book_done', total=2, success=0, skipped=2,
+                                   warnings=0, warning_pages=[], failed=0, error=None))
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+        Image.new('RGB', (12, 12), 'blue').save(outputs[1])
+        job['baseline'] = panel.output_snapshot(outputs)
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
+        Image.new('RGB', (16, 16), 'red').save(outputs[1])
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+
     def test_rescan_selects_only_warning_book_and_requires_fresh_output(self):
         a, b = self.book('a'), self.book('b')
         self.existing(a)
