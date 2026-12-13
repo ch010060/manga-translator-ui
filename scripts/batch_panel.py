@@ -139,6 +139,10 @@ QGroupBox { border:1px solid $border; border-radius:8px; margin-top:10px; paddin
  font-weight:600; color:$info; }
 QGroupBox::title { subcontrol-origin:margin; left:10px; padding:0 6px; }
 QLabel#settingsHint { color:$muted; font-size:12px; }
+QLabel#logCounterError { color:#ff9ba5; background:rgba(242,126,137,0.20);
+ border:1px solid rgba(242,126,137,0.50); border-radius:8px; padding:1px 7px; font-size:11px; font-weight:600; }
+QLabel#logCounterWarn { color:#f4c878; background:rgba(240,189,112,0.18);
+ border:1px solid rgba(240,189,112,0.48); border-radius:8px; padding:1px 7px; font-size:11px; font-weight:600; }
 QMenu { background:$surface; color:$text; border:1px solid $border; border-radius:6px; padding:4px; }
 QMenu::item { padding:6px 18px 6px 12px; border-radius:4px; }
 QMenu::item:selected { background:$selected; color:white; }
@@ -315,8 +319,16 @@ class BatchSummary(QLabel):
 
 PROGRESS_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 ROW_TINT_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+STATUS_TONE_ROLE = int(Qt.ItemDataRole.UserRole) + 3
 ROW_HEIGHT = 38
 ROW_TINTS = {'info': '#173147', 'error': '#381e2a', 'warning': '#362a1a'}
+STATUS_BADGE_STYLE = {
+    'info': ('#8ec1ff', '#6fa7ff', (111, 167, 255, 40), (111, 167, 255, 145), True),
+    'success': ('#72e0b4', '#5cdbab', (92, 219, 171, 34), (92, 219, 171, 120), True),
+    'error': ('#ff9ba5', '#ff8795', (242, 126, 137, 46), (242, 126, 137, 160), True),
+    'warning': ('#f4c878', '#f0bd70', (232, 187, 104, 40), (232, 187, 104, 145), True),
+    'muted': ('#9aa9bc', '#8c98aa', (140, 152, 170, 26), (140, 152, 170, 90), False),
+}
 STATUS_PRESENTATION = {
     '待處理': ('clock', 'muted'), '排隊中': ('clock', 'muted'), '部分完成': ('clock', 'muted'),
     '未選取': ('book', 'muted'), '執行中': ('play', 'info'), '已完成': ('check', 'success'),
@@ -345,6 +357,89 @@ class RowTintDelegate(QStyledItemDelegate):
     def paint(self, painter, option, index):
         self._paint_tint(painter, option, index)
         super().paint(painter, option, index)
+
+
+class StatusBadgeDelegate(RowTintDelegate):
+    """Paint column-1 status labels as crisp semantic pills while preserving underlying item text."""
+    def paint(self, painter, option, index):
+        text = str(index.data(Qt.ItemDataRole.DisplayRole) or '')
+        if not text:
+            return super().paint(painter, option, index)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ''
+        opt.icon = QIcon()
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)
+        self._paint_tint(painter, option, index)
+        tone = index.data(STATUS_TONE_ROLE) or STATUS_PRESENTATION.get(text, ('clock', 'muted'))[1]
+        fg_hex, dot_hex, bg_rgba, border_rgba, show_dot = STATUS_BADGE_STYLE.get(tone, STATUS_BADGE_STYLE['muted'])
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        font = QFont(option.font)
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setPixelSize(12)
+        painter.setFont(font)
+        metrics = painter.fontMetrics()
+        max_pill_w = max(24.0, option.rect.width() - 12.0)
+        dot_space = 13.0 if show_dot else 0.0
+        horiz_pad = 18.0
+        text_avail = max(12, int(max_pill_w - horiz_pad - dot_space))
+        elided = metrics.elidedText(text, Qt.TextElideMode.ElideRight, text_avail)
+        pill_w = min(max_pill_w, metrics.horizontalAdvance(elided) + horiz_pad + dot_space)
+        pill_h = min(22.0, max(18.0, option.rect.height() - 8.0))
+        top = option.rect.top() + (option.rect.height() - pill_h) / 2.0
+        rect = QRectF(option.rect.left() + 6.0, top, pill_w, pill_h)
+        radius = pill_h / 2.0
+        painter.setPen(QPen(QColor(*border_rgba), 1.0))
+        painter.setBrush(QColor(*bg_rgba))
+        painter.drawRoundedRect(rect, radius, radius)
+        text_left = rect.left() + 9.0
+        if show_dot:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(dot_hex))
+            painter.drawEllipse(QPointF(text_left + 3.5, rect.center().y()), 3.2, 3.2)
+            text_left += dot_space
+        painter.setPen(QColor(fg_hex))
+        text_rect = QRectF(text_left, rect.top(), max(0.0, rect.right() - 8.0 - text_left), rect.height())
+        painter.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided)
+        painter.restore()
+
+
+class BackendHealthChip(QWidget):
+    """Clickable footer backend status chip with colored indicator dot."""
+    clicked = pyqtSignal()
+
+    def __init__(self, label, parent=None):
+        super().__init__(parent)
+        self._clickable = True
+        self.dot = QLabel()
+        self.dot.setObjectName('backendDot')
+        self.dot.setFixedSize(10, 10)
+        self.label = label
+        row = QHBoxLayout(self)
+        row.setContentsMargins(2, 2, 2, 2)
+        row.setSpacing(7)
+        row.addWidget(self.dot)
+        row.addWidget(self.label, 1)
+        self.set_tone('warning')
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def set_tone(self, tone):
+        self.setProperty('tone', tone)
+        color = THEME.get(tone, '#667b92')
+        self.dot.setStyleSheet(f'background:{color};border-radius:5px;')
+
+    def set_clickable(self, enabled):
+        self._clickable = bool(enabled)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if enabled else Qt.CursorShape.ArrowCursor)
+
+    def mouseReleaseEvent(self, event):
+        if self._clickable and event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
 
 class PageProgressDelegate(RowTintDelegate):
@@ -818,6 +913,7 @@ class Panel(QMainWindow):
         self.setMinimumSize(980, 600)
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAcceptDrops(True)
         self.settings = QSettings('MangaTranslator', 'BatchPanel')
         self.defaults = {**vars(batch.parse_args(['--root', '.'])), **GUI_DEFAULTS}
         self.advanced = {key: self.defaults[key] for key in (
@@ -919,7 +1015,10 @@ class Panel(QMainWindow):
         self.backend_status.setText('正在檢查翻譯後端…')
         self.backend_status.setWordWrap(False)
         self.backend_status.setToolTip('連線成功只代表服務可達，不保證模型能正常完成翻譯。')
-        backend_row.addWidget(self.backend_status, 1)
+        self.backend_chip = BackendHealthChip(self.backend_status)
+        self.backend_chip.clicked.connect(self._on_backend_chip_clicked)
+        self.backend_dot = self.backend_chip.dot
+        backend_row.addWidget(self.backend_chip, 1)
         self.retry_backend = QPushButton('重新檢查')
         self.retry_backend.hide()
         self.retry_backend.clicked.connect(lambda: self.check_backend())
@@ -1014,7 +1113,32 @@ class Panel(QMainWindow):
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.table.setItemDelegate(RowTintDelegate(self.table))
+        self.table.setItemDelegateForColumn(1, StatusBadgeDelegate(self.table))
         self.table.setItemDelegateForColumn(2, PageProgressDelegate(self.table))
+        self.empty_overlay = QWidget(self.table.viewport())
+        self.empty_overlay.setObjectName('emptyOverlay')
+        self.empty_overlay.setStyleSheet('background:transparent;')
+        empty_box = QVBoxLayout(self.empty_overlay)
+        empty_box.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_box.setSpacing(6)
+        self.empty_icon = QLabel()
+        self.empty_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_box.addWidget(self.empty_icon)
+        self.empty_title = QLabel()
+        self.empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_title.setStyleSheet('font-size:14px;font-weight:600;color:#dce7f3;')
+        empty_box.addWidget(self.empty_title)
+        self.empty_subtitle = QLabel()
+        self.empty_subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty_subtitle.setStyleSheet(f"color:{THEME['muted']};")
+        empty_box.addWidget(self.empty_subtitle)
+        self.empty_reset_button = QPushButton('重設搜尋與篩選')
+        self.empty_reset_button.setObjectName('empty_reset_button')
+        self.empty_reset_button.clicked.connect(self.reset_view_filters)
+        self.empty_reset_button.hide()
+        empty_box.addWidget(self.empty_reset_button, alignment=Qt.AlignmentFlag.AlignCenter)
+        self.table.model().rowsInserted.connect(lambda *_a: self.update_empty_overlay())
+        self.table.model().rowsRemoved.connect(lambda *_a: self.update_empty_overlay())
         self.table.verticalScrollBar().sliderPressed.connect(self.pause_follow)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -1047,6 +1171,14 @@ class Panel(QMainWindow):
         self.log_errors_only.toggled.connect(self.show_log)
         self.log_errors_only.hide()
         log_bar.addWidget(self.log_errors_only)
+        self.log_error_badge = QLabel()
+        self.log_error_badge.setObjectName('logCounterError')
+        self.log_error_badge.hide()
+        log_bar.addWidget(self.log_error_badge)
+        self.log_warn_badge = QLabel()
+        self.log_warn_badge.setObjectName('logCounterWarn')
+        self.log_warn_badge.hide()
+        log_bar.addWidget(self.log_warn_badge)
         log_bar.addStretch()
         layout.addLayout(log_bar)
         self.overall = QProgressBar()
@@ -1114,6 +1246,7 @@ class Panel(QMainWindow):
         self.stop_button.setEnabled(self.has_owned_processes() and
                                     any(j.get('process') is not None and j.get('cleanup') is None for j in self.jobs))
         self.retry_backend.setEnabled(editable and not checking)
+        self.backend_chip.set_clickable(editable and not checking)
         for row in range(self.table.rowCount()):
             item = self.table.item(row, 0)
             if item is not None:
@@ -1121,6 +1254,7 @@ class Panel(QMainWindow):
                 item.setFlags(flags | Qt.ItemFlag.ItemIsUserCheckable if editable and not self.jobs[row].get('archive_protected')
                               else flags & ~Qt.ItemFlag.ItemIsUserCheckable)
         self.update_row_actions()
+        self.update_empty_overlay()
         self.update_summary()
 
     def update_row_actions(self):
@@ -1252,16 +1386,22 @@ class Panel(QMainWindow):
         self.jobs.clear()
         self.table.setRowCount(0)
         self.log.clear()
+        self.log_error_badge.hide()
+        self.log_warn_badge.hide()
         self.search.clear()
         self.active_filter = 'all'
         self.filter_buttons['all'].setChecked(True)
         self.scanned_root = None
         self.stats.setText('任務已清空')
+        self.update_empty_overlay()
         self.transition(Lifecycle.IDLE)
 
     def toggle_log(self, visible):
         self.log.setVisible(visible)
         self.log_errors_only.setVisible(visible)
+        if not visible:
+            self.log_error_badge.hide()
+            self.log_warn_badge.hide()
         if visible:
             available = max(1, self.content_splitter.height())
             log_height = min(220, max(100, available // 3))
@@ -1273,6 +1413,8 @@ class Panel(QMainWindow):
             self.content_splitter.setSizes([self.content_splitter.height(), 0])
 
     def eventFilter(self, watched, event):
+        if watched is self.table.viewport() and event.type() == QEvent.Type.Resize:
+            self.empty_overlay.setGeometry(self.table.viewport().rect())
         if (isinstance(watched, QWidget) and watched.window() is self
                 and event.type() in (QEvent.Type.MouseMove, QEvent.Type.MouseButtonPress)):
             point = self.mapFromGlobal(event.globalPosition().toPoint())
@@ -1330,6 +1472,65 @@ class Panel(QMainWindow):
         for row, job in enumerate(self.jobs):
             hidden = (query not in job['book'].name.casefold()) or not self.matches_status_filter(job)
             self.table.setRowHidden(row, hidden)
+        self.update_empty_overlay()
+
+    def reset_view_filters(self):
+        self.search.clear()
+        self.filter_buttons['all'].setChecked(True)
+        self.set_status_filter('all')
+
+    def update_empty_overlay(self):
+        row_count = self.table.rowCount()
+        has_visible = any(not self.table.isRowHidden(row) for row in range(row_count))
+        if has_visible:
+            self.empty_overlay.hide()
+            return
+        self.empty_overlay.setGeometry(self.table.viewport().rect())
+        if row_count == 0:
+            self.empty_icon.setPixmap(action_icon('folder', THEME['info']).pixmap(QSize(34, 34), self.devicePixelRatioF()))
+            self.empty_title.setText('拖放書庫資料夾到此處')
+            self.empty_subtitle.setText('或點選上方「選擇書庫」／「掃描書庫」以載入漫畫目錄')
+            self.empty_reset_button.hide()
+        else:
+            self.empty_icon.setPixmap(action_icon('search', THEME['warning']).pixmap(QSize(34, 34), self.devicePixelRatioF()))
+            self.empty_title.setText('沒有符合目前搜尋或篩選條件的書籍')
+            self.empty_subtitle.setText('可清除關鍵字或切回「全部」以檢視所有項目')
+            self.empty_reset_button.show()
+        self.empty_overlay.show()
+        self.empty_overlay.raise_()
+
+    @staticmethod
+    def _dropped_directory(mime_data):
+        if mime_data is None or not mime_data.hasUrls():
+            return None
+        for url in mime_data.urls():
+            if url.isLocalFile():
+                path = Path(url.toLocalFile())
+                if path.is_dir():
+                    return path
+        return None
+
+    def dragEnterEvent(self, event):
+        if self.can_edit_jobs() and self._dropped_directory(event.mimeData()) is not None:
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event):
+        if not self.can_edit_jobs():
+            event.ignore()
+            return
+        folder = self._dropped_directory(event.mimeData())
+        if folder is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self.root.setText(str(folder))
+        self.scan()
+
+    def _on_backend_chip_clicked(self):
+        if self.can_edit_jobs() and self.backend_worker is None and self.queued_check is None:
+            self.check_backend()
 
     def apply_selection(self, mode):
         if not self.can_edit_jobs():
@@ -1389,6 +1590,7 @@ class Panel(QMainWindow):
         self.new_check(self.config_identity())
         self.backend_status.setText('設定已變更，等待重新檢查…')
         self.backend_status.setStyleSheet('color:#b8c8dd;border:0;padding:0;')
+        self.backend_chip.set_tone('warning')
         if self.backend_worker is None and not self.has_owned_processes():
             self.check_delay.start()
         self.sync_ui()
@@ -1419,6 +1621,7 @@ class Panel(QMainWindow):
         self.backend_identity = None
         self.backend_status.setText('正在連接翻譯後端…')
         self.backend_status.setStyleSheet('color:#b8c8dd;border:0;padding:0;')
+        self.backend_chip.set_tone('warning')
         if self.backend_worker is None:
             self.queued_check = None
             self.backend_request = request
@@ -1450,9 +1653,11 @@ class Panel(QMainWindow):
         self.backend_status.setText(summary if len(summary) <= 110 else summary[:107] + '…')
         self.backend_status.setToolTip(summary + '\n' + message +
                                        '\n連線成功只代表服務可達，不保證模型能正常完成翻譯。'
-                                       '\n模型名稱為後端回報的可用模型，不代表已完成推論驗證。')
+                                       '\n模型名稱為後端回報的可用模型，不代表已完成推論驗證。'
+                                       '\n閒置時點擊此處可重新檢查後端連線。')
         self.backend_status.setStyleSheet(
             'border:0;padding:0;color:' + ('#86dfac;' if ok else '#ff8e97;'))
+        self.backend_chip.set_tone('success' if ok else 'error')
     def backend_finished(self, request, worker):
         if self.backend_worker is not worker:
             return
@@ -2511,6 +2716,7 @@ class Panel(QMainWindow):
             item.setIcon(action_icon(icon, THEME[tone]))
             item.setForeground(QColor(THEME[tone]))
             item.setData(Qt.ItemDataRole.UserRole, status)
+            item.setData(STATUS_TONE_ROLE, tone)
         tint_key = ('info' if display == '執行中'
                     else 'error' if status in ('失敗', '異常退出', '清理失敗')
                     else 'warning' if (status == '已完成' and warnings) or status in ('停滯逾時', '總時間逾時')
@@ -2537,12 +2743,22 @@ class Panel(QMainWindow):
         self.update_row_actions()
         row = self.table.currentRow()
         if row < 0 or row >= len(self.jobs):
+            self.log_error_badge.hide()
+            self.log_warn_badge.hide()
             return
         job = self.jobs[row]
         tail = job['tail']
+        lines = tail.splitlines()
+        levels = [classify_log_line(line) for line in lines]
+        err_count = sum(level == 'error' for level in levels)
+        warn_count = sum(level == 'warning' for level in levels)
+        log_visible = self.log_toggle.isChecked()
+        self.log_error_badge.setText(f'錯誤 {err_count}')
+        self.log_error_badge.setVisible(log_visible and err_count > 0)
+        self.log_warn_badge.setText(f'警告 {warn_count}')
+        self.log_warn_badge.setVisible(log_visible and warn_count > 0)
         if self.log_errors_only.isChecked():
-            matched = [line for line in tail.splitlines()
-                       if classify_log_line(line) in ('error', 'warning')]
+            matched = [line for line, level in zip(lines, levels) if level in ('error', 'warning')]
             tail = '\n'.join(matched) if matched else '（此書目前無錯誤或警告訊息）'
         text = (str(job['path']) + '\n\n' if job['path'] else '') + tail
         if self.log.toPlainText() != text:
