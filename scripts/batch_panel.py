@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from PyQt6.QtCore import QProcess, QProcessEnvironment, QSettings, QTimer, QUrl, Qt, QThread, pyqtSignal, QSize, QEvent, QObject, QRectF, QPointF
-from PyQt6.QtGui import QDesktopServices, QFont, QColor, QIcon, QPixmap, QPainter, QPen, QPalette, QSyntaxHighlighter, QTextCharFormat
+from PyQt6.QtGui import QDesktopServices, QFont, QColor, QIcon, QKeySequence, QPixmap, QPainter, QPen, QPalette, QShortcut, QSyntaxHighlighter, QTextCharFormat
 from PyQt6.QtSvg import QSvgRenderer
 from PyQt6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
@@ -32,6 +32,7 @@ import headless_batch_by_first_level_dirs as batch
 from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, source_images, validate_gui_outputs as validate_outputs
 from batch_retry import pending_pages
 from batch_output_cleanup import archived_outputs, cleanup_completed_book, has_archive_record
+from taskbar_progress import TaskbarProgress
 
 
 # QSpinBox is signed 32-bit. Use the full safe positive range rather than
@@ -1065,6 +1066,12 @@ class Panel(QMainWindow):
         self.check_delay.timeout.connect(self.check_backend)
         self.config.textChanged.connect(self.config_changed)
         QTimer.singleShot(0, self.check_backend)
+        self.taskbar = TaskbarProgress()
+        self._shortcuts = [
+            QShortcut(QKeySequence('Ctrl+F'), self, activated=self.focus_search),
+            QShortcut(QKeySequence('Escape'), self, activated=self.clear_search_shortcut),
+            QShortcut(QKeySequence('F5'), self, activated=self.rescan_shortcut),
+        ]
         decorate_buttons(self)
         for widget in [self, *self.findChildren(QWidget)]:
             widget.setMouseTracking(True)
@@ -1196,6 +1203,30 @@ class Panel(QMainWindow):
     def present_summary(self, text, tone, icon, state, detail, numbers, alert=None):
         self.stats.present(text, tone, icon, state, detail, numbers, alert=alert)
         set_tone(self.overall, tone)
+        self.sync_taskbar_progress()
+
+    def sync_taskbar_progress(self):
+        taskbar = getattr(self, 'taskbar', None)
+        if taskbar is None:
+            return
+        hwnd = int(self.winId()) if self.isVisible() else 0
+        if self.lifecycle in (Lifecycle.PREFLIGHT, Lifecycle.ARCHIVING):
+            taskbar.update(hwnd, 'indeterminate', 0, 100)
+            return
+        if self.lifecycle in (Lifecycle.RUNNING, Lifecycle.STOPPING) and self.run_jobs and self.started:
+            metrics = self.batch_metrics()
+            done, total = metrics['pages_done'], metrics['pages_total']
+            if any(job['status'] == '清理失敗' for job in self.run_jobs):
+                taskbar.update(hwnd, 'error', max(1, done), max(1, total))
+            elif self.lifecycle == Lifecycle.STOPPING:
+                taskbar.update(hwnd, 'paused', done, max(1, total))
+            elif total <= 0:
+                taskbar.update(hwnd, 'indeterminate', 0, 100)
+            else:
+                state = 'error' if metrics['failed'] else 'normal'
+                taskbar.update(hwnd, state, done, total)
+            return
+        taskbar.clear(hwnd)
 
     def reset_summary(self):
         if hasattr(self, 'completion_box'):
@@ -1455,11 +1486,33 @@ class Panel(QMainWindow):
     def pause_follow(self):
         self.follow = False
 
+    def focus_search(self):
+        self.search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.search.selectAll()
+
+    def clear_search_shortcut(self):
+        if self.search.text() or self.active_filter != 'all':
+            self.search.clear()
+            self.filter_buttons['all'].setChecked(True)
+            self.set_status_filter('all')
+
+    def rescan_shortcut(self):
+        if self.can_edit_jobs() and self.root.text().strip():
+            self.scan()
+
     def locate_running(self):
-        for row, job in enumerate(self.jobs):
-            if job['status'] == '執行中':
-                self.table.scrollToItem(self.table.item(row, 0))
-                break
+        target = next((row for row, job in enumerate(self.jobs)
+                       if job['status'] == '執行中' and not job.get('lane_waiting')), None)
+        if target is None:
+            target = next((row for row, job in enumerate(self.jobs) if job['status'] == '執行中'), None)
+        if target is None:
+            return
+        if self.table.isRowHidden(target):
+            self.search.clear()
+            self.filter_buttons['all'].setChecked(True)
+            self.set_status_filter('all')
+        self.table.selectRow(target)
+        self.table.scrollToItem(self.table.item(target, 0), QAbstractItemView.ScrollHint.PositionAtCenter)
 
     def preferences(self):
         dialog = QDialog(self)
@@ -2565,6 +2618,9 @@ class Panel(QMainWindow):
             event.ignore()  # Finish asynchronously; never destroy a running QThread.
             return
         self.timer.stop()
+        if getattr(self, 'taskbar', None) is not None:
+            self.taskbar.clear(int(self.winId()) if self.isVisible() else 0)
+            self.taskbar.close()
         event.accept()
 
 
