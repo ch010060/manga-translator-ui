@@ -670,9 +670,12 @@ class OutputCleanupWorker(QThread):
         self.results = []
 
     def run(self):
-        for index, book, outputs in self.targets:
+        for index, book, outputs, reused in self.targets:
             self.progress.emit(f'正在清理：{book.name}')
             try:
+                # Another book may have spent minutes archiving ahead of this one.
+                if reused and output_snapshot(reused) != reused:
+                    raise ValueError('等待清理期間既有成品已變動，保留原圖')
                 final = cleanup_completed_book(book, outputs)
                 self.results.append((index, final, None))
             except Exception as exc:
@@ -1992,6 +1995,7 @@ class Panel(QMainWindow):
             raise RuntimeError('Cannot reset an owned/unverified process')
         valid, _ = validate_outputs(p for p in outputs if p not in retry)
         job['retry_outputs'] = retry
+        job['completed_at_start'] = False
         if selected and not job.get('archive_protected'):
             job['archive_error'] = None
         job.pop('retry_baseline', None)
@@ -2006,6 +2010,7 @@ class Panel(QMainWindow):
         if selected and self.options.force:
             job['done'] = 0
         elif selected and valid == len(outputs):
+            job['completed_at_start'] = True
             job['status'] = '已完成'
         if job.get('archive_protected'):
             job['status'] = '已完成' if job.get('archived') else '清理失敗'
@@ -2554,7 +2559,11 @@ class Panel(QMainWindow):
             for index, job in enumerate(self.run_jobs):
                 if (job['status'] == '已完成' and not job.get('error') and not job.get('archive_protected')
                         and self.cleanup_receipt_is_safe(job) and not job.get('stop_reason')):
-                    targets.append((index, job['book'], tuple(job['outputs'])))
+                    reused = {}
+                    if job['completed_at_start'] or job['lane_event']['skipped']:
+                        reused = {p: sig for p, sig in job['initial_snapshot'].items()
+                                  if p not in job['retry_outputs']}
+                    targets.append((index, job['book'], tuple(job['outputs']), reused))
             self.archive_skipped = len(self.run_jobs) - len(targets)
             if targets:
                 self.archive_progress = f'準備清理 {len(targets)} 本成功作品'
@@ -2593,6 +2602,12 @@ class Panel(QMainWindow):
     @staticmethod
     def cleanup_receipt_is_safe(job):
         event = job.get('lane_event')
+        if job.get('completed_at_start'):
+            # reset_job validated every output and deliberately launched no worker.
+            return (event is None and job['start'] is None and not job['retry_outputs']
+                    and job['initial_valid'] == job['total'] > 0
+                    and len(job['initial_snapshot']) == job['total']
+                    and output_snapshot(job['outputs']) == job['initial_snapshot'])
         if not isinstance(event, dict) or event.get('event') != 'book_done':
             return False
         counts = ('success', 'failed', 'skipped', 'total', 'warnings')
@@ -2604,18 +2619,22 @@ class Panel(QMainWindow):
             return False
         if event['skipped'] == 0:
             return event['success'] == job['total']
-        # Only a warning retry may reuse already validated, unchanged pages.
+        # Ordinary resumes and warning retries may reuse only verified outputs.
         retry = job.get('retry_outputs')
-        if (not retry or event['skipped'] < job['initial_valid']
+        # A replacement worker may skip every page after the first worker
+        # repaired all pending outputs but exited before reporting completion.
+        if (retry is None or event['success'] < 0
+                or (event['success'] == 0 and 'retry_baseline' not in job)
+                or event['skipped'] < job['initial_valid']
                 or event['success'] + event['skipped'] != job['total']):
             return False
         reused = {p: sig for p, sig in job['initial_snapshot'].items() if p not in retry}
+        if len(reused) != job['initial_valid']:
+            return False
         if 'retry_baseline' in job:
             # The final worker also skips pages repaired before the requeue.
             current = output_snapshot(job['baseline'])
             first = job['retry_baseline']
-            if len(reused) != job['initial_valid']:
-                return False
             reused.update({p: sig for p, sig in job['baseline'].items()
                            if p in retry and sig != first.get(p) and current.get(p) == sig})
         return len(reused) == event['skipped'] and output_snapshot(reused) == reused

@@ -28,14 +28,18 @@ from PIL import Image
 book, mode = Path(sys.argv[1]), sys.argv[2]
 result = book/'result'; result.mkdir(exist_ok=True)
 mapping = {}
+reused = 0
 for source in book.glob('*.png'):
     target = result/source.name
-    Image.new('RGB', (8, 8), 'blue').save(target)
+    if mode == 'resume' and target.exists():
+        reused += 1
+    else:
+        Image.new('RGB', (8, 8), 'blue').save(target)
     mapping[str(target)] = str(source)
 if not (mode == 'missing_map' and book.name == 'b'):
     (result/'translation_map.json').write_text(json.dumps(mapping), encoding='utf-8')
 if mode != 'no_receipt':
-    skipped = len(mapping) if mode == 'skipped' else 0
+    skipped = len(mapping) if mode == 'skipped' else reused
     receipt = dict(event='book_done', book=str(book), error=None, interrupted=None,
                    success=len(mapping)-skipped, failed=0, skipped=skipped, total=len(mapping),
                    warnings=int(mode == 'warning' and book.name == 'b'),
@@ -84,6 +88,22 @@ class Cases(GuiCleanupTests):
         self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
         self.assertEqual(panel.validate_outputs(outputs, panel.validation_baseline(job, True))[0], 1)
         Image.new('RGB', (22, 22), 'blue').save(outputs[0])
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+
+    def test_requeued_worker_skips_all_only_after_verified_repairs(self):
+        book = self.book('repaired')
+        self.existing(book)
+        outputs = tuple(sorted((book/'result').glob('*.png')))
+        initial = panel.output_snapshot(outputs)
+        job = dict(total=2, initial_valid=1, retry_outputs={outputs[1]},
+                   initial_snapshot=initial, retry_baseline=initial, baseline=initial,
+                   lane_event=dict(event='book_done', total=2, success=0, skipped=2,
+                                   warnings=0, warning_pages=[], failed=0, error=None))
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+        Image.new('RGB', (12, 12), 'blue').save(outputs[1])
+        job['baseline'] = panel.output_snapshot(outputs)
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
+        Image.new('RGB', (16, 16), 'red').save(outputs[1])
         self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
 
     def test_rescan_selects_only_warning_book_and_requires_fresh_output(self):
@@ -296,6 +316,47 @@ class Cases(GuiCleanupTests):
             self.assertEqual((b/name).read_bytes(), data)
         self.assertFalse((a/'result').exists())
         self.assertTrue((a/'translation_map.json').is_file())
+
+    def test_resume_and_prevalidated_selection_cleanup(self):
+        partial, full = self.book('partial'), self.book('full')
+        self.existing(partial, ('001.png',))
+        self.existing(full)
+        mapping = {str(p): str(full/p.name) for p in (full/'result').glob('*.png')}
+        (full/'result/translation_map.json').write_text(json.dumps(mapping), encoding='utf-8')
+        self.window.cleanup_outputs.setChecked(True)
+        self.launch('resume')
+        self.settled()
+        self.assertEqual(self.window.archive_counts, (2, 0, 0))
+        for book in (partial, full):
+            self.assertFalse((book/'result').exists())
+            self.assertTrue((book/'translation_map.json').exists())
+
+    def test_existing_output_changed_in_cleanup_queue_keeps_originals(self):
+        book = self.book()
+        self.existing(book)
+        outputs = tuple((book/'result').glob('*.png'))
+        worker = panel.OutputCleanupWorker([(0, book, outputs, panel.output_snapshot(outputs))], None)
+        Image.new('RGB', (12, 12), 'blue').save(outputs[0])
+        with patch.object(panel, 'cleanup_completed_book') as cleanup_book:
+            worker.run()
+            cleanup_book.assert_not_called()
+        self.assertIn('已變動', worker.results[0][2])
+
+    def test_changed_or_unverified_reused_output_blocks_cleanup(self):
+        book = self.book()
+        self.existing(book)
+        outputs = tuple((book/'result').glob('*.png'))
+        job = dict(total=2, retry_outputs=set(), initial_valid=2, start=None, outputs=outputs,
+                   completed_at_start=True, initial_snapshot=panel.output_snapshot(outputs))
+        self.assertTrue(panel.Panel.cleanup_receipt_is_safe(job))
+        Image.new('RGB', (15, 15), 'blue').save(outputs[0])
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+        job.update(completed_at_start=False, initial_valid=1, lane_event=dict(
+            event='book_done', total=2, success=1, skipped=1, warnings=0,
+            warning_pages=[], failed=0, error=None))
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
+        del job['initial_snapshot'][outputs[1]]
+        self.assertFalse(panel.Panel.cleanup_receipt_is_safe(job))
 
     def test_missing_or_skipped_receipt_never_authorizes_deletion(self):
         self.book()
