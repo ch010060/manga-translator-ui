@@ -85,7 +85,9 @@ class SettingsAndInteractionTests(unittest.TestCase):
         # Context menu exposes actions, respects log availability, and copies text to clipboard.
         menu = self.window.build_table_menu(0)
         actions = {a.text(): a for a in menu.actions() if not a.isSeparator()}
-        self.assertEqual(set(actions), {'開啟輸出資料夾', '查看完整日誌', '複製書名', '複製書籍路徑'})
+        self.assertEqual(set(actions), {
+            '快速預覽成品頁（原圖／譯圖）', '開啟輸出資料夾', '查看完整日誌', '複製書名', '複製書籍路徑',
+        })
         self.assertTrue(actions['查看完整日誌'].isEnabled())
 
         actions['複製書名'].trigger()
