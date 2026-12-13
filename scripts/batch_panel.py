@@ -32,6 +32,7 @@ import headless_batch_by_first_level_dirs as batch
 from batch_job_runtime import WindowsJob, expected_outputs, output_snapshot, source_images, validate_gui_outputs as validate_outputs
 from batch_retry import pending_pages
 from batch_output_cleanup import archived_outputs, cleanup_completed_book, has_archive_record
+from page_preview import PagePreviewDialog, collect_book_preview_pages
 
 
 # QSpinBox is signed 32-bit. Use the full safe positive range rather than
@@ -2514,11 +2515,37 @@ class Panel(QMainWindow):
     def open_result(self):
         self.open_result_for(self.table.currentRow())
 
+    def preview_book_for(self, row, warnings_only=False):
+        if not 0 <= row < len(self.jobs):
+            return None
+        job = self.jobs[row]
+        pages = collect_book_preview_pages(job)
+        if not pages:
+            QMessageBox.information(self, '無法預覽', '此書目前沒有可預覽的原圖或譯圖檔案。')
+            return None
+        dialog = PagePreviewDialog(
+            job['book'].name, job['book'], pages,
+            archived=bool(job.get('archived')),
+            start_warnings_only=warnings_only,
+            parent=self,
+        )
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.show()
+        self._preview_dialog = dialog
+        return dialog
+
     def build_table_menu(self, row):
         if not 0 <= row < len(self.jobs):
             return None
         job = self.jobs[row]
         menu = QMenu(self)
+        preview_act = menu.addAction('快速預覽成品頁（原圖／譯圖）')
+        preview_act.triggered.connect(lambda: self.preview_book_for(row, warnings_only=False))
+        warnings = int((job.get('lane_event') or {}).get('warnings') or 0)
+        if warnings > 0:
+            warn_act = menu.addAction(f'快速預覽需檢查頁（{warnings} 頁）')
+            warn_act.triggered.connect(lambda: self.preview_book_for(row, warnings_only=True))
+        menu.addSeparator()
         open_out = menu.addAction('開啟輸出資料夾')
         open_out.triggered.connect(lambda: self.open_result_for(row))
         open_log = menu.addAction('查看完整日誌')
