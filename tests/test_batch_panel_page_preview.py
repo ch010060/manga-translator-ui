@@ -49,6 +49,37 @@ class PagePreviewTests(unittest.TestCase):
         self.assertIsNone(archived_pages[0].source)
         self.assertEqual(archived_pages[0].output, out_img)
 
+    def test_collect_preserves_distinct_sources_sharing_stem_and_supports_format_conversion(self):
+        book = self.root / 'vol_shared_stem'
+        result = book / 'result'
+        result.mkdir(parents=True)
+        # Shared stem 001.jpg + 001.png (both translated), warning only on 001.jpg.
+        src_jpg, src_png = book / '001.jpg', book / '001.png'
+        out_jpg, out_png = result / '001.jpg', result / '001.png'
+        # Unambiguous format-converted pair: 002.jpg -> result/002.webp.
+        src_conv, out_conv = book / '002.jpg', result / '002.webp'
+        # Shared stem 003.jpg (no output yet) + 003.png (translated).
+        src3_jpg, src3_png, out3_png = book / '003.jpg', book / '003.png', result / '003.png'
+        for p in (src_jpg, src_png, out_jpg, out_png, src_conv, out_conv, src3_jpg, src3_png, out3_png):
+            Image.new('RGB', (32, 32), (20, 40, 60)).save(p)
+
+        pages = collect_book_preview_pages({
+            'book': book,
+            'outputs': [out_jpg, out_png, out_conv, out3_png],
+            'archived': False,
+            'lane_event': {'warnings': 2, 'warning_pages': [str(src_jpg), str(src_conv)]},
+        })
+        by_name = {p.name: p for p in pages}
+        self.assertEqual(set(by_name), {'001.jpg', '001.png', '002.jpg', '003.png', '003.jpg'})
+        self.assertEqual((by_name['001.jpg'].source, by_name['001.jpg'].output, by_name['001.jpg'].warning),
+                         (src_jpg, out_jpg, True))
+        self.assertEqual((by_name['001.png'].source, by_name['001.png'].output, by_name['001.png'].warning),
+                         (src_png, out_png, False))
+        self.assertEqual((by_name['002.jpg'].source, by_name['002.jpg'].output, by_name['002.jpg'].warning),
+                         (src_conv, out_conv, True))
+        self.assertEqual((by_name['003.png'].source, by_name['003.png'].output), (src3_png, out3_png))
+        self.assertEqual((by_name['003.jpg'].source, by_name['003.jpg'].output), (src3_jpg, None))
+
     def test_preview_dialog_navigation_warning_filter_and_external_open(self):
         book = self.book('vol_nav')
         Image.new('RGB', (80, 120), (30, 60, 90)).save(book / '003.png')

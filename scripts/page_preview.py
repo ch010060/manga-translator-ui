@@ -75,32 +75,54 @@ def collect_book_preview_pages(job: dict) -> list[PreviewPage]:
     warn_names, warn_stems = _warning_tokens(job)
     outputs = [Path(p) for p in (job.get('outputs') or ())]
     sources = [] if archived else [p for p in source_images(book) if p.is_file()]
-    source_by_stem = {p.stem.casefold(): p for p in sources}
+    source_by_name = {p.name.casefold(): p for p in sources}
+    sources_by_stem: dict[str, list[Path]] = {}
+    for p in sources:
+        sources_by_stem.setdefault(p.stem.casefold(), []).append(p)
+    outputs_by_stem: dict[str, list[Path]] = {}
+    for p in outputs:
+        outputs_by_stem.setdefault(p.stem.casefold(), []).append(p)
+
     pages: list[PreviewPage] = []
-    seen_stems: set[str] = set()
+    used_sources: set[Path] = set()
 
     for out in outputs:
+        name_key = out.name.casefold()
         stem_key = out.stem.casefold()
-        seen_stems.add(stem_key)
-        src = source_by_stem.get(stem_key)
-        if src is not None and src.resolve() == out.resolve():
-            src = None
+        unambiguous_stem = (
+            len(sources_by_stem.get(stem_key, ())) <= 1
+            and len(outputs_by_stem.get(stem_key, ())) <= 1
+        )
+        src = source_by_name.get(name_key)
+        if src is None and unambiguous_stem:
+            cands = sources_by_stem.get(stem_key, ())
+            if len(cands) == 1 and cands[0] not in used_sources:
+                src = cands[0]
+        if src is not None:
+            if src.resolve() == out.resolve():
+                src = None
+            else:
+                used_sources.add(src)
         out_path = out if out.is_file() else None
         if src is None and out_path is None:
             continue
         display_name = (src or out).name
         is_warn = (
             display_name.casefold() in warn_names
-            or out.name.casefold() in warn_names
-            or stem_key in warn_stems
+            or name_key in warn_names
+            or (unambiguous_stem and stem_key in warn_stems)
         )
         pages.append(PreviewPage(name=display_name, source=src, output=out_path, warning=is_warn))
 
     for src in sources:
-        stem_key = src.stem.casefold()
-        if stem_key in seen_stems:
+        if src in used_sources:
             continue
-        is_warn = src.name.casefold() in warn_names or stem_key in warn_stems
+        stem_key = src.stem.casefold()
+        unambiguous_stem = (
+            len(sources_by_stem.get(stem_key, ())) <= 1
+            and len(outputs_by_stem.get(stem_key, ())) <= 1
+        )
+        is_warn = src.name.casefold() in warn_names or (unambiguous_stem and stem_key in warn_stems)
         pages.append(PreviewPage(name=src.name, source=src, output=None, warning=is_warn))
     return pages
 
