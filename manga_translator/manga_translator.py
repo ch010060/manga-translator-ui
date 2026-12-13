@@ -3134,6 +3134,12 @@ class MangaTranslator:
             # Request debug image for balloon_fill mode when verbose
             need_debug_img = self.verbose and config.render.layout_mode == 'balloon_fill'
             result = await dispatch_rendering(render_base_img, ctx.text_regions, config, ctx.img_rgb, return_debug_img=need_debug_img, skip_font_scaling=skip_font_scaling)
+            skipped = sum(getattr(region, 'render_warning', False) is True for region in (ctx.text_regions or []))
+            if skipped:
+                warning = f'{skipped} 个文字区域渲染失败'
+                previous = getattr(ctx, 'translation_warning', None)
+                ctx.translation_warning = f'{previous} / {warning}' if previous else warning
+                logger.warning(f'{ctx.image_name}: {ctx.translation_warning}')
             
             # Handle debug image if returned
             if need_debug_img and isinstance(result, tuple):

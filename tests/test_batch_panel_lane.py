@@ -188,6 +188,32 @@ class Cases(LaneTests):
         self.assertTrue(all(j['status'] == '已完成' for j in jobs.values()))
         self.assertEqual(sorted(b for launch in self.launches() for b in launch['books']), list('abcd'))
 
+    def test_memory_pressure_holds_pending_until_recovery(self):
+        self.window.advanced['memory_percent'] = 95
+        with patch('psutil.virtual_memory') as memory:
+            memory.return_value.percent = 98.9
+            jobs = self.start(['a', 'b'], lane_books=2, mode='memory_once')
+            self.pump(lambda: jobs['b']['memory_requeues'] == 1)
+            self.window.tick()
+            self.assertEqual(len(self.launches()), 1)
+            self.assertEqual(jobs['b']['status'], '待處理')
+            memory.return_value.percent = 80
+            self.window.tick()
+            self.settled()
+            self.assertEqual(jobs['b']['status'], '已完成')
+
+    def test_memory_wait_timeout_blocks_cleanup(self):
+        self.window.advanced['memory_percent'] = 95
+        with patch('psutil.virtual_memory') as memory:
+            memory.return_value.percent = 98
+            jobs = self.start(['a', 'b'], lane_books=2, mode='memory_once')
+            self.pump(lambda: jobs['b']['memory_requeues'] == 1)
+            self.window.memory_wait_since -= 61
+            self.window.tick()
+            self.assertTrue(self.window.batch_stopped)
+            self.assertEqual(jobs['b']['status'], '已停止')
+            self.assertEqual(len(self.launches()), 1)
+
     def test_dynamic_lane_memory_exit_preserves_pending_books(self):
         jobs = self.start(['a', 'b', 'c', 'd'], lane_books=4, concurrency=3, mode='memory_once')
         self.settled()
